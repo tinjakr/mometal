@@ -292,6 +292,8 @@ struct AneShareParams {
     uint32_t lin_base_w[16];
     uint32_t lin_chunk_w[16];
     uint32_t lin_hdr_w[16];
+    uint32_t ane_flat;
+    uint32_t lin_flat_base_w[16];
 };
 
 static inline AneShareParams make_ane_share_params(const AneShareLayer& sl, uint32_t M) {
@@ -305,6 +307,8 @@ static inline AneShareParams make_ane_share_params(const AneShareLayer& sl, uint
     std::memcpy(ap.lin_base_w, sl.lin_base_w, sizeof(ap.lin_base_w));
     std::memcpy(ap.lin_chunk_w, sl.lin_chunk_w, sizeof(ap.lin_chunk_w));
     std::memcpy(ap.lin_hdr_w, sl.lin_hdr_w, sizeof(ap.lin_hdr_w));
+    ap.ane_flat = sl.is_flat ? 1u : 0u;
+    std::memcpy(ap.lin_flat_base_w, sl.lin_flat_base_w, sizeof(ap.lin_flat_base_w));
     return ap;
 }
 
@@ -768,6 +772,16 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                         pso_ane_hf4_down_m16_sk4_bf16_ = ctx_.pipeline_u32_constants("common", pfx + "down_m16_sk4_bf16",pfx + "down_m16_sk4_bf16"+ ane_sfx, ane_fc);
                         pso_ane_hf4_swiglu_m24_bf16_   = ctx_.pipeline_u32_constants("common", pfx + "swiglu_m24_bf16",  pfx + "swiglu_m24_bf16"  + ane_sfx, ane_fc);
                         pso_ane_hf4_down_m24_sk4_bf16_ = ctx_.pipeline_u32_constants("common", pfx + "down_m24_sk4_bf16",pfx + "down_m24_sk4_bf16"+ ane_sfx, ane_fc);
+                        bool any_flat = false;
+                        for (int li_layer = 0; li_layer < num_layers_ && !any_flat; ++li_layer) {
+                            any_flat = ane_share_->layer(li_layer).is_flat;
+                        }
+                        if (any_flat) {
+                            // macOS 27+ e5bundle flat [O][K/2] payload kernels (zero repack; read the
+                            // per-client ANED weights.bin pages directly — same pages ANE runs on).
+                            pso_ane_flat_gateup_ = ctx_.pipeline_u32_constants("common", "ane_flat_gateup_tiled",  "ane_flat_gateup_tiled"  + ane_sfx, ane_fc);
+                            pso_ane_flat_down_sk_ = ctx_.pipeline_u32_constants("common", "ane_flat_down_tiled_sk", "ane_flat_down_tiled_sk" + ane_sfx, ane_fc);
+                        }
                         for (int i = 0; i < num_layers_; ++i) {
                             std::string ls = "layers." + std::to_string(i) + ".mlp.";
                             skip_prefixes.push_back("model.language_model." + ls);
@@ -3133,6 +3147,68 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
         const uint32_t n_q_down  = 2u * sl.n_subblocks;
         const uint32_t sk_down   = (M == 1u) ? n_q_down : std::min<uint32_t>(n_q_down, 4u);
 
+        // macOS 27+ e5bundle FLAT [O][K/2] single-copy: tiled BM=64 kernels over the
+        // row-major e5 payload (any M). gate/up -> swiglu_f16 -> split-K down -> reduce.
+        if (sl.is_flat && pso_ane_flat_gateup_ != nil && pso_ane_flat_down_sk_ != nil) {
+            const uint32_t m_tiles = ceil_div(M, 64u);
+            AneShareParams ap = make_ane_share_params(sl, M);
+
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ane_flat_gateup_];
+            [enc setBuffer:(id<MTLBuffer>)sl.hwx_buf offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)sl.buf_scales_offs offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(sl.intermediate_size, 64u), m_tiles, 2u)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier();
+
+            uint32_t n_elem = M * sl.intermediate_size;
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_swiglu_f16_];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
+            [enc setBytes:&n_elem length:sizeof(n_elem) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(n_elem, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+
+            const uint32_t n_q      = 2u * sl.n_subblocks;
+            const size_t part_cap   = [(id<MTLBuffer>)buf_mlp_up_ length];
+            uint32_t sk = 1u;
+            for (uint32_t cand : {n_q, n_q / 2u, 2u, 1u}) {
+                if (cand >= 1u && cand <= n_q && (n_q % cand == 0u) &&
+                    static_cast<size_t>(cand) * M * sl.hidden_size * sizeof(float) <= part_cap) {
+                    sk = cand;
+                    break;
+                }
+            }
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ane_flat_down_sk_];
+            [enc setBuffer:(id<MTLBuffer>)sl.hwx_buf offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)sl.buf_scales_offs offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:3];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(sl.hidden_size, 64u), m_tiles, sk)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier();
+
+            QmmSkParams sp{M, static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(intermediate_size_), 1u, sk};
+            if (next_norm != nullptr) {
+                encode_sk_reduce_norm_mt(enc, buf_mlp_up_, buf_hidden_, hid_off, *next_norm, dual_out_f32, buf_normed_,
+                                         M, static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(intermediate_size_), sk);
+            } else {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_];
+                [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:hid_off atIndex:1];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(M * static_cast<uint32_t>(hidden_size_), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            barrier();
+            return;
+        }
+
         if (M == 1u) {
             AneShareParams ap = make_ane_share_params(sl, 1u);
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ane_hf4_swiglu_m1_];
@@ -4158,6 +4234,56 @@ void Qwen38Model::encode_ane_tail_mlp(id enc_id, const LayerWeights& lw, id hid_
 
     if (lw.ane_share_idx >= 0 && ane_share_ && ane_share_->has_layer(lw.ane_share_idx)) {
         const AneShareLayer& sl = ane_share_->layer(lw.ane_share_idx);
+        // macOS 27+ e5bundle FLAT [O][K/2] single-copy (any gm)
+        if (sl.is_flat && pso_ane_flat_gateup_ != nil && pso_ane_flat_down_sk_ != nil) {
+            AneShareParams ap = make_ane_share_params(sl, gm);
+            const uint32_t m_tiles = ceil_div(gm, 64u);
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ane_flat_gateup_];
+            [enc setBuffer:(id<MTLBuffer>)sl.hwx_buf offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)sl.buf_scales_offs offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(sl.intermediate_size, 64u), m_tiles, 2u)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier();
+
+            uint32_t n_elem = gm * sl.intermediate_size;
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_swiglu_f16_];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
+            [enc setBytes:&n_elem length:sizeof(n_elem) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(n_elem, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+
+            const uint32_t n_q = 2u * sl.n_subblocks;
+            const size_t part_cap = [(id<MTLBuffer>)buf_mlp_up_ length];
+            uint32_t sk = 1u;
+            for (uint32_t cand : {n_q, n_q / 2u, 2u, 1u}) {
+                if (cand >= 1u && cand <= n_q && (n_q % cand == 0u) &&
+                    static_cast<size_t>(cand) * gm * sl.hidden_size * sizeof(float) <= part_cap) { sk = cand; break; }
+            }
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ane_flat_down_sk_];
+            [enc setBuffer:(id<MTLBuffer>)sl.hwx_buf offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)sl.buf_scales_offs offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:3];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(sl.hidden_size, 64u), m_tiles, sk)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier();
+
+            QmmSkParams sp{gm, static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(intermediate_size_), 1u, sk};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)hid_buf offset:tail_hid_off atIndex:1];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(gm * static_cast<uint32_t>(hidden_size_), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         const uint32_t tgx_gu_m1 = ceil_div(sl.intermediate_size / 8u, 4u);
         const uint32_t tgx_gu_m8 = (ane_share_->group_rows() == 32u)
             ? (sl.intermediate_size / 32u)
@@ -14551,8 +14677,7 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
         }
     }
     if (draft_vocab_size_ == MED_DRAFT_VOCAB) {
-        rebuild_draft_row_map_for_vocab(draft_vocab_size_);
-    }
+        rebuild_draft_row_map_for_vocab(draft_vocab_size_);    }
     return true;
 }
 

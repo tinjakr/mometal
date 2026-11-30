@@ -677,6 +677,8 @@ private:
     id pso_ane_hf4_down_m16_sk4_bf16_ = nil;
     id pso_ane_hf4_swiglu_m24_bf16_ = nil;
     id pso_ane_hf4_down_m24_sk4_bf16_ = nil;
+    id pso_ane_flat_gateup_ = nil;   // macOS 27+ e5bundle flat [O][K/2] payload kernels
+    id pso_ane_flat_down_sk_ = nil;
     id pso_lmh_build_bitscreen_ = nil;
     id pso_bs_quant_x_ = nil;
     id pso_bs_score_b1_ = nil;

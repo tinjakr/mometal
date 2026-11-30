@@ -710,6 +710,7 @@ uint64_t expected_chunk_bytes_hpr(uint32_t O, uint32_t K, uint32_t hdr_per_row) 
     return ((raw + 63ull) / 64ull) * 64ull;
 }
 
+
 // Verify ALL N/N linears bit-exact (group 0 + mid + last/tail group + 32B LUT check for NF4)
 // on an ALREADY-OPEN regular-file fd (zero stat/parse/mmap TOCTOU) and bind a zero-copy MTLBuffer
 // whose Metal deallocator block owns the RAII MmapRegion (zero use-after-unmap, zero throw leak!).
@@ -994,6 +995,207 @@ void sort_hwx_globally(std::vector<HwxFound>& found,
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// macOS 27+ ANED per-client e5bundle weight container ("weights/weights.bin").
+// Verified layout (macOS 27.2 / build 26B123, h17g, cross-checked against ANE
+// one-hot weight extraction):
+//   [0x00] u32 container version (4), u32 field (2), 48 reserved bytes
+//   sections: 32-byte header + 32 reserved bytes, then payload at the header's
+//     payload_file_offset (u32 at header+16):
+//       [magic 0xDEADBEEF][kind u32][payload_size u32][rsvd u32][payload_off u32][3 rsvd u32]
+//   Observed sections (single MLP): kind=8 4-bit weights (size = O*K/2),
+//   kind=8 1088xint16 aux, kind=1 O x fp16 per-row scales, kind=1 O x fp16
+//   zero points (zero for symmetric). 4-bit payload: [O][K/2] row-major,
+//   two's-complement u4, low nibble first. The file is a verbatim copy of the
+//   compiled model's weights/weight.bin. On this OS the legacy global cache
+//   /Library/Caches/com.apple.aned is EPERM-locked; artifacts materialize
+//   (asynchronously) per client under
+//   ~/Library/Caches/<client>/com.apple.e5rt.e5bundlecache/<build>/<hash>/*.bundle/
+//   where <client> is the loading process (bundle id, or executable name for
+//   non-bundled binaries such as `mometal`).
+// ---------------------------------------------------------------------------
+struct E5Section {
+    uint64_t hdr_off = 0;
+    uint32_t kind = 0;
+    uint64_t size = 0;
+    uint64_t off = 0;
+};
+
+// Fail-closed parse: validates version, first-header position, per-section magic,
+// payload bounds and non-overlap of all payload regions. Never trusts offsets.
+bool parse_e5_weight_sections(const uint8_t* buf, size_t file_size,
+                              std::vector<E5Section>& out, std::string& why) {
+    auto fail = [&](const char* m) { why = m; return false; };
+    if (file_size < 0x60u) return fail("e5 container: file too small");
+    uint32_t n_sections = 0;
+    std::memcpy(&n_sections, buf, 4); // dword[0] = number of section headers in the file
+    uint32_t first_magic = 0;
+    std::memcpy(&first_magic, buf + 0x40, 4);
+    if (first_magic != 0xDEADBEEFu) return fail("e5 container: no section header at 0x40");
+
+    std::vector<E5Section> secs;
+    for (size_t off = 0; off + 32u <= file_size; off += 4u) {
+        if (std::memcmp(buf + off, "\xEF\xBE\xAD\xDE", 4) != 0) continue;
+        const uint8_t* p = buf + off;
+        uint32_t kind = 0, size32 = 0, off32 = 0;
+        std::memcpy(&kind, p + 4, 4);
+        std::memcpy(&size32, p + 8, 4);
+        std::memcpy(&off32, p + 16, 4);
+        E5Section s;
+        s.hdr_off = off;
+        s.kind = kind;
+        s.size = size32;
+        s.off = off32;
+        if (s.off + s.size > file_size) return fail("e5 container: payload out of bounds");
+        for (const auto& t : secs) {
+            if (s.off < t.off + t.size && t.off < s.off + s.size) {
+                return fail("e5 container: overlapping payload sections");
+            }
+        }
+        secs.push_back(s);
+    }
+    if (secs.empty()) return fail("e5 container: no valid sections");
+    if (secs.size() != static_cast<size_t>(n_sections))
+        return fail("e5 container: section count mismatch");
+    out = std::move(secs);
+    return true;
+}
+
+// Bit-exact check of a FLAT [O][K/2] 4-bit payload (row-major, two's-complement u4,
+// low nibble first) against the source weight.bin: group 0 + mid + last group,
+// whole rows compared. Fail-closed: any mismatch -> false.
+bool verify_e5_flat_payload(const uint8_t* payload, size_t payload_size, const SrcLinear& sl,
+                            std::ifstream& wf, std::string& why) {
+    const uint64_t need = (static_cast<uint64_t>(sl.O) * sl.K) / 2u;
+    if (payload_size != need) { why = "flat payload size mismatch"; return false; }
+    const uint32_t row_bytes = sl.K >> 1;
+    if (row_bytes == 0u) { why = "flat payload: empty row"; return false; }
+    std::vector<uint8_t> row_src(row_bytes);
+    auto row_ok = [&](uint32_t row) -> bool {
+        wf.seekg(static_cast<std::streamoff>(sl.w_off + static_cast<uint64_t>(row) * row_bytes));
+        wf.read(reinterpret_cast<char*>(row_src.data()), static_cast<std::streamsize>(row_bytes));
+        if (!wf.good()) return false;
+        return std::memcmp(payload + static_cast<uint64_t>(row) * row_bytes,
+                           row_src.data(), row_bytes) == 0;
+    };
+    const uint32_t n_groups = sl.O / 8u;
+    const uint32_t check_gis[3] = {0u, n_groups / 2u, n_groups - 1u};
+    for (uint32_t cgi : check_gis) {
+        for (uint32_t j = 0; j < 8u; ++j) {
+            if (!row_ok(cgi * 8u + j)) { why = "flat payload group mismatch"; return false; }
+        }
+    }
+    return true;
+}
+
+// Bit-exact verify + zero-copy bind of an e5bundle FLAT artifact (fail-closed).
+// Each of the 16 linears must map to a distinct payload section of size O*K/2 that
+// passes group-0 + mid + last fingerprint checks against the source weight.bin.
+// Non-uniform LUT4 (nf4) is rejected: the flat kernels decode two's-complement u4
+// directly, so a LUT-resolved payload cannot be expressed without the LUT kernel.
+bool verify_and_bind_e5_flat(id<MTLDevice> device, MetalContext& ctx, size_t page_sz,
+                             const std::string& mdir, const ParsedMlpSource& src,
+                             const std::string& e5_path, const std::vector<E5Section>& secs,
+                             AneShareLayer& dst) {
+    if (src.is_nonuniform_lut) return false;
+    int fd = open(e5_path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0) { close(fd); return false; }
+    size_t fsz = static_cast<size_t>(st.st_size);
+    size_t aligned_sz = ((fsz + page_sz - 1) / page_sz) * page_sz;
+    void* ptr = mmap(nullptr, aligned_sz, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (ptr == MAP_FAILED) return false;
+
+    const uint8_t* fbytes = reinterpret_cast<const uint8_t*>(ptr);
+    std::ifstream wf(mdir + "/weights/weight.bin", std::ios::binary);
+    if (!wf) { munmap(ptr, aligned_sz); return false; }
+
+    std::vector<bool> used(secs.size(), false);
+    uint32_t flat_base_w[16] = {};
+    for (uint32_t li = 0; li < src.n_linears; ++li) {
+        const SrcLinear& sl = src.lins[li];
+        uint64_t need = (static_cast<uint64_t>(sl.O) * sl.K) / 2u;
+        int si = -1;
+        for (size_t i = 0; i < secs.size(); ++i)
+            if (!used[i] && secs[i].size == need) { si = static_cast<int>(i); break; }
+        if (si < 0) { munmap(ptr, aligned_sz); return false; }
+        used[si] = true;
+        if (secs[si].off + need > fsz) { munmap(ptr, aligned_sz); return false; }
+        std::string why;
+        if (!verify_e5_flat_payload(fbytes + secs[si].off, need, sl, wf, why)) {
+            munmap(ptr, aligned_sz);
+            return false;
+        }
+        flat_base_w[li] = static_cast<uint32_t>(secs[si].off / 4u);
+    }
+
+    // Bind zero-copy MTLBuffer whose Metal deallocator captures the RAII MmapRegion owner:
+    // guarantees munmap runs strictly after Metal/IOGPU & all command buffers release hwx_buf,
+    // and automatically munmaps if alloc_shared() throws below!
+    auto region = std::make_shared<MmapRegion>(ptr, aligned_sz);
+    __block std::shared_ptr<MmapRegion> block_region = region;
+    id<MTLBuffer> mbuf = [device newBufferWithBytesNoCopy:region->ptr
+                                                   length:region->len
+                                                  options:MTLResourceStorageModeShared
+                                              deallocator:^(void*, NSUInteger) {
+                                                  block_region.reset();
+                                              }];
+    if (!mbuf) return false;
+
+    size_t n_so = src.scales.size();
+    id<MTLBuffer> so_buf = ctx.alloc_shared(n_so * 2 * sizeof(float));
+    float* so_ptr = reinterpret_cast<float*>([so_buf contents]);
+    for (size_t i = 0; i < n_so; ++i) {
+        so_ptr[2 * i + 0] = src.scales[i];
+        so_ptr[2 * i + 1] = src.offs[i];
+    }
+
+    dst.hwx_buf = mbuf;
+    dst.mmap_ptr = ptr;
+    dst.mapped_size = aligned_sz;
+    dst.buf_scales_offs = so_buf;
+    dst.buf_lut16 = nil;
+    dst.is_lut4 = src.is_lut4;
+    dst.is_nonuniform_lut = false;
+    dst.is_flat = true;
+    std::memcpy(dst.lin_flat_base_w, flat_base_w, sizeof(flat_base_w));
+    dst.hidden_size = src.hidden_size;
+    dst.intermediate_size = src.intermediate_size;
+    dst.sub_size = src.sub_size;
+    dst.dk_size = src.dk_size;
+    dst.n_subblocks = src.n_subblocks;
+    dst.ready = true;
+    return true;
+}
+
+// Scan a directory tree for e5bundle "weights/weights.bin" artifacts in [min_sz, max_sz].
+void scan_e5_under_dir(const fs::path& dir, uint64_t min_sz, uint64_t max_sz,
+                       std::unordered_set<std::string>& seen_paths,
+                       std::vector<std::string>& out_paths,
+                       std::vector<uint64_t>& out_sizes) {
+    std::error_code ec_rec;
+    for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec_rec);
+         it != fs::recursive_directory_iterator(); it.increment(ec_rec)) {
+        if (ec_rec) { ec_rec.clear(); continue; }
+        std::error_code ec_f;
+        if (!it->is_regular_file(ec_f) || ec_f) continue;
+        const fs::path& fp = it->path();
+        if (fp.filename() != "weights.bin" || fp.parent_path().filename() != "weights") continue;
+        auto sz = it->file_size(ec_f);
+        if (ec_f) continue;
+        if (sz >= min_sz && sz <= max_sz) {
+            std::string p = fp.string();
+            if (seen_paths.insert(p).second) {
+                out_paths.push_back(std::move(p));
+                out_sizes.push_back(static_cast<uint64_t>(sz));
+            }
+        }
+    }
+}
+
+
 AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_models_dir,
                                  const std::string& tag, int num_layers,
                                  uint32_t hidden_size, uint32_t intermediate_size) {
@@ -1103,17 +1305,23 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                 uint32_t mhid = 0, minter = 0, mgrp = 0;
                 int mnl = 0, mrows = 0, mconv = -1;
                 std::istringstream iss(hdr_line);
+                // MIHWX2: full field check. MIE5F1: macOS 27+ e5bundle FLAT manifest
+                // (5-field header — no group/rows/conv/osver fields; flat payload layout).
                 bool hdr_ok = false;
-                if ((iss >> magic >> mhid >> minter >> mnl >> mfmt >> mgrp >> mrows >> mconv >> mosver) &&
-                    magic == "MIHWX2" &&
+                if ((iss >> magic >> mhid >> minter >> mnl >> mfmt) &&
+                    (magic == "MIHWX2" || magic == "MIE5F1") &&
                     mhid == hidden_size && minter == intermediate_size &&
-                    mnl == num_layers && mfmt == format_name_ &&
-                    (mgrp == 8u || mgrp == 32u) &&
-                    mrows == mil_block_rows &&
-                    mconv == conv4d_flag &&
-                    mosver == osver_tok) {
-                    hdr_ok = true;
-                    manifest_grp = mgrp;
+                    mnl == num_layers && mfmt == format_name_) {
+                    if (magic == "MIE5F1") {
+                        hdr_ok = true;
+                    } else if ((iss >> mgrp >> mrows >> mconv >> mosver) &&
+                               (mgrp == 8u || mgrp == 32u) &&
+                               mrows == mil_block_rows &&
+                               mconv == conv4d_flag &&
+                               mosver == osver_tok) {
+                        hdr_ok = true;
+                        manifest_grp = mgrp;
+                    }
                 }
                 if (hdr_ok) {
                     std::error_code ec1;
@@ -1121,7 +1329,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                     const std::string os_prefix = osver.empty() ? (aned_root + "/") : (aned_root + "/" + osver + "/");
                     std::vector<uint8_t> seen_hint(static_cast<size_t>(num_layers), 0u);
                     std::string line;
-                    while (!ec1 && std::getline(mf, line)) {
+                    while (std::getline(mf, line)) {
                         if (!line.empty() && line.back() == '\r') line.pop_back();
                         size_t t1 = line.find('\t');
                         size_t t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
@@ -1139,12 +1347,25 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                         }
                         int L = static_cast<int>(L_u);
                         std::string hp = line.substr(t2 + 1);
-                        // Constrain manifest paths strictly to Apple's current-OS ANE compiled-model cache root
+                        // Constrain manifest paths strictly to the expected ANE cache root
                         bool path_ok = false;
-                        if (hp.size() > os_prefix.size() &&
-                            hp.rfind(os_prefix, 0) == 0 &&
-                            hp.find("..") == std::string::npos &&
-                            hp.size() >= 10 && hp.compare(hp.size() - 10, 10, "/model.hwx") == 0) {
+                        if (magic == "MIE5F1" && hp.find("..") == std::string::npos &&
+                            hp.size() >= 20 && hp.compare(hp.size() - 20, 20, "/weights/weights.bin") == 0) {
+                            // MIE5F1: per-client e5bundle cache, ~/Library/Caches/<client>/com.apple.e5rt.e5bundlecache/
+                            const char* home_e = std::getenv("HOME");
+                            if (home_e) {
+                                const std::string caches_prefix = std::string(home_e) + "/Library/Caches/";
+                                const std::string e5_marker = "/com.apple.e5rt.e5bundlecache/";
+                                if (hp.rfind(caches_prefix, 0) == 0 && hp.find(e5_marker) != std::string::npos) {
+                                    std::error_code ec2;
+                                    fs::path cand_c = fs::weakly_canonical(fs::path(hp), ec2);
+                                    path_ok = !ec2 && fs::is_regular_file(cand_c);
+                                }
+                            }
+                        } else if (!ec1 && hp.size() > os_prefix.size() &&
+                                   hp.rfind(os_prefix, 0) == 0 &&
+                                   hp.find("..") == std::string::npos &&
+                                   hp.size() >= 10 && hp.compare(hp.size() - 10, 10, "/model.hwx") == 0) {
                             std::error_code ec2;
                             fs::path cand_c = fs::weakly_canonical(fs::path(hp), ec2);
                             if (!ec2) {
@@ -1192,11 +1413,33 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                                         }
                                         const size_t fsz = static_cast<size_t>(st.st_size);
                                         if (static_cast<uint64_t>(fsz) != h.expected_size) continue;
+                                        std::string mdir = ane_models_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
+                                        // Sniff container: e5bundle (0xDEADBEEF section header at 0x40) vs legacy model.hwx.
+                                        uint32_t magic40 = 0;
+                                        if (fsz >= 0x60u && ::pread(sfd.get(), &magic40, 4, 0x40) != 4) {
+                                            magic40 = 0;
+                                        }
+                                        if (magic40 == 0xDEADBEEFu) {
+                                            // macOS 27+ per-client e5bundle: fail-closed flat bind.
+                                            const size_t asz = ((fsz + page_sz - 1u) / page_sz) * page_sz;
+                                            void* eptr = ::mmap(nullptr, asz, PROT_READ, MAP_SHARED, sfd.get(), 0);
+                                            if (eptr == MAP_FAILED) continue;
+                                            std::vector<E5Section> secs;
+                                            std::string why;
+                                            const bool ok = parse_e5_weight_sections(reinterpret_cast<const uint8_t*>(eptr), fsz, secs, why) &&
+                                                verify_and_bind_e5_flat(device, ctx, page_sz, mdir, parsed_srcs[L], h.path, secs, layers_[L]);
+                                            ::munmap(eptr, asz);
+                                            if (ok) {
+                                                matched_hwx_paths[L] = h.path;
+                                                matched_hwx_sizes[L] = fsz;
+                                                ok_cnt.fetch_add(1);
+                                            }
+                                            continue;
+                                        }
                                         std::vector<KernelTensorInfo> kts;
                                         if (!parse_hwx_kernel_tensors_fd(sfd.get(), fsz, kts) || kts.size() < min_kts) {
                                             continue;
                                         }
-                                        std::string mdir = ane_models_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
                                         if (verify_and_bind_hwx_fd(device, ctx, page_sz, mdir, parsed_srcs[L],
                                                                    sfd.get(), fsz, kts, manifest_grp, layers_[L])) {
                                             matched_hwx_paths[L] = h.path;
@@ -1529,6 +1772,21 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
             std::vector<uint64_t> all_sizes;
             sort_hwx_globally(all_found, all_paths, all_sizes);
             if (all_paths.empty() && shared_count_ == 0) {
+                std::error_code ec_leg;
+                bool legacy_exists = fs::exists(aned_root, ec_leg);
+                if (!legacy_exists) {
+                    if (ec_leg.value() == EPERM) {
+                        std::fprintf(stderr,
+                                     "[ane-share] Legacy ANED cache %s is present but locked by the OS (EPERM) — "
+                                     "not scannable on this macOS build (macOS 27+ moved ANE artifacts to the "
+                                     "per-client e5bundle cache under ~/Library/Caches/<client>/)\n",
+                                     aned_root.c_str());
+                    } else {
+                        std::fprintf(stderr,
+                                     "[ane-share] Legacy ANED cache %s not present\n",
+                                     aned_root.c_str());
+                    }
+                }
                 std::fprintf(stderr, "[ane-share] No readable 4-bit model.hwx files (%.1f-%.1f MB) found in %s\n",
                              min_hwx_sz / (1024.0 * 1024.0), max_hwx_sz / (1024.0 * 1024.0), aned_root.c_str());
                 if (saw_eacces || saw_eacces_atomic.load(std::memory_order_relaxed)) {
@@ -1546,16 +1804,230 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
             }
         }
 
+        // -----------------------------------------------------------------------
+        // TIER 4 (macOS 27+): per-client ANED e5bundle cache.
+        //   ~/Library/Caches/<proc>/com.apple.e5rt.e5bundlecache/**/weights/weights.bin
+        // The legacy global cache is EPERM-locked on macOS 27+ and artifacts are
+        // materialized (asynchronously) per client in a new 0xDEADBEEF container.
+        // Fail-closed: sections are bounds-checked, every linear is verified
+        // bit-exact vs the source weight.bin before any buffer is exposed.
+        // -----------------------------------------------------------------------
+        if (!manifest_hit_all && shared_count_ < num_layers) {
+            const char* home_env = std::getenv("HOME");
+            if (home_env) {
+                const fs::path e5_root = fs::path(home_env) / "Library" / "Caches" /
+                                         current_proc_basename() / "com.apple.e5rt.e5bundlecache";
+                std::error_code ec_e5;
+                if (fs::is_directory(e5_root, ec_e5) && !ec_e5) {
+                    std::vector<std::string> e5_paths;
+                    std::vector<uint64_t> e5_sizes;
+                    scan_e5_under_dir(e5_root, min_hwx_sz, max_hwx_sz, seen_paths, e5_paths, e5_sizes);
+
+                    struct E5Entry {
+                        std::string path;
+                        uint64_t size = 0;
+                        bool parsed = false;
+                        std::string parse_err;
+                        std::vector<E5Section> secs;    // all payload sections (file order)
+                        std::vector<KernelTensorInfo> kts;   // chunk-conformant linears (file order)
+                        bool all_chunk = false;              // every linear chunk-conformant
+                    };
+                    std::vector<E5Entry> e5_entries(e5_paths.size());
+                    if (!e5_paths.empty()) {
+                        std::string first_parse_err;
+                        std::atomic<size_t> next_e5{0};
+                        int n_thr = std::min<int>(8, static_cast<int>(e5_paths.size()));
+                        std::vector<std::thread> ths;
+                        for (int ti = 0; ti < n_thr; ++ti) {
+                            ths.emplace_back([&]() {
+                                while (true) {
+                                    size_t idx = next_e5.fetch_add(1);
+                                    if (idx >= e5_paths.size()) break;
+                                    int fd = open(e5_paths[idx].c_str(), O_RDONLY);
+                                    if (fd < 0) continue;
+                                    struct stat st{};
+                                    if (fstat(fd, &st) != 0) { close(fd); continue; }
+                                    size_t fsz = static_cast<size_t>(st.st_size);
+                                    size_t asz = ((fsz + page_sz - 1) / page_sz) * page_sz;
+                                    void* ptr = mmap(nullptr, asz, PROT_READ, MAP_SHARED, fd, 0);
+                                    close(fd);
+                                    if (ptr == MAP_FAILED) continue;
+                                    E5Entry& en = e5_entries[idx];
+                                    en.path = e5_paths[idx];
+                                    en.size = e5_sizes[idx];
+                                    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(ptr);
+                                    std::vector<E5Section> secs;
+                                    std::string why;
+                                    if (parse_e5_weight_sections(bytes, fsz, secs, why)) {
+                                        en.parsed = true;
+                                        en.secs = secs;
+                                        // Map the MLP's 16 linears (fixed order) to payload sections in file order.
+                                        const ParsedMlpSource& src0 = parsed_srcs[0];
+                                        std::vector<bool> used(secs.size(), false);
+                                        bool all_chunk = true;
+                                        for (uint32_t li = 0; li < src0.n_linears; ++li) {
+                                            const SrcLinear& sl = src0.lins[li];
+                                            uint64_t need = (static_cast<uint64_t>(sl.O) * sl.K) / 2u;
+                                            int sec_i = -1;
+                                            for (size_t si = 0; si < secs.size(); ++si) {
+                                                if (!used[si] && secs[si].size == need) { sec_i = static_cast<int>(si); break; }
+                                            }
+                                            if (sec_i < 0) { all_chunk = false; continue; }
+                                            used[sec_i] = true;
+                                            const uint64_t sec_off = secs[sec_i].off;
+                                            bool placed = false;
+                                            const std::array<uint32_t, 3> cand_hdrs = src0.is_lut4
+                                                ? std::array<uint32_t, 3>{16u, 0u, 24u}
+                                                : (src0.is_asym ? std::array<uint32_t, 3>{24u, 16u, 0u}
+                                                                 : std::array<uint32_t, 3>{16u, 0u, 24u});
+                                            for (uint32_t hb : cand_hdrs) {
+                                                uint64_t cb = expected_chunk_bytes_hpr(sl.O, sl.K, hb);
+                                                if (secs[sec_i].size == 16ull * cb) {
+                                                    KernelTensorInfo kt{};
+                                                    for (int c = 0; c < 16; ++c) {
+                                                        kt.chunk_off[c] = sec_off + static_cast<uint64_t>(c) * cb;
+                                                    }
+                                                    kt.chunk_bytes = cb;
+                                                    en.kts.push_back(kt);
+                                                    placed = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!placed) all_chunk = false;
+                                        }
+                                        en.all_chunk = all_chunk && en.kts.size() == src0.n_linears;
+                                    } else {
+                                        en.parse_err = why;
+                                        if (first_parse_err.empty()) first_parse_err = why;
+                                    }
+                                    munmap(ptr, asz);
+                                }
+                            });
+                        }
+                        for (auto& th : ths) th.join();
+
+                        // Match chunk-conformant artifacts via the existing bit-exact verifier.
+                        std::unordered_map<uint64_t, std::vector<size_t>> fp0_to_e5;
+                        for (size_t idx = 0; idx < e5_entries.size(); ++idx) {
+                            const E5Entry& en = e5_entries[idx];
+                            if (!en.parsed || !en.all_chunk) continue;
+                            std::ifstream f(en.path, std::ios::binary);
+                            if (!f) continue;
+                            for (const auto& kt : en.kts) {
+                                for (uint32_t hdr_b : {24u, 16u, 0u}) {
+                                    if (kt.chunk_bytes == expected_chunk_bytes_hpr(probe_sub, probe_hid, hdr_b)) {
+                                        uint64_t fp64 = 0;
+                                        f.seekg(static_cast<std::streamoff>(kt.chunk_off[0] + LUT4_BYTES + hdr_b));
+                                        f.read(reinterpret_cast<char*>(&fp64), 8);
+                                        if (f.good()) fp0_to_e5[fp64].push_back(idx);
+                                    }
+                                }
+                            }
+                        }
+                        int e5_matched = 0;
+                        std::vector<int> e5_unmatched;
+                        for (int L = 0; L < num_layers; ++L) {
+                            if (!layers_[L].ready && parsed_ok[L]) e5_unmatched.push_back(L);
+                        }
+                        for (int L : e5_unmatched) {
+                            const ParsedMlpSource& src = parsed_srcs[L];
+                            uint64_t fp0_key = 0;
+                            std::memcpy(&fp0_key, src.lins[0].fp0_g8.data(), 8);
+                            auto it_c = fp0_to_e5.find(fp0_key);
+                            if (it_c == fp0_to_e5.end()) continue;
+                            std::string mdir = ane_models_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
+                            for (size_t hi : it_c->second) {
+                                const E5Entry& en = e5_entries[hi];
+                                ScopedFd sfd(::open(en.path.c_str(), O_RDONLY));
+                                if (!sfd) continue;
+                                struct stat est{};
+                                if (::fstat(sfd.get(), &est) != 0 || !S_ISREG(est.st_mode)) continue;
+                                if (verify_and_bind_hwx_fd(device, ctx, page_sz, mdir, src, sfd.get(),
+                                                           static_cast<size_t>(est.st_size), en.kts,
+                                                           preferred_g, layers_[L])) {
+                                    matched_hwx_paths[L] = en.path;
+                                    matched_hwx_sizes[L] = en.size;
+                                    ++e5_matched;
+                                    break;
+                                }
+                            }
+                        }
+                        shared_count_ += e5_matched;
+
+                        // Bind FLAT [O][K/2] artifacts (macOS 27+ e5bundle): fail-closed bit-exact
+                        // verify of all 16 linears per file, then zero-copy bind via the ane_flat_* kernels.
+                        int e5_flat_matched = 0;
+                        int flat_files_seen = 0;
+                        if (shared_count_ < num_layers) {
+                            for (auto& en : e5_entries) {
+                                if (!en.parsed || en.all_chunk) continue;
+                                ++flat_files_seen;
+                                bool bound_any = false;
+                                for (int L = 0; L < num_layers && !bound_any; ++L) {
+                                    if (layers_[L].ready || !parsed_ok[L]) continue;
+                                    std::string mdir = ane_models_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
+                                    if (verify_and_bind_e5_flat(device, ctx, page_sz, mdir, parsed_srcs[L],
+                                                                en.path, en.secs, layers_[L])) {
+                                        matched_hwx_paths[L] = en.path;
+                                        matched_hwx_sizes[L] = en.size;
+                                        ++e5_flat_matched;
+                                        bound_any = true;
+                                    }
+                                }
+                            }
+                            shared_count_ += e5_flat_matched;
+                        }
+
+                        if (e5_matched > 0 || e5_flat_matched > 0) {
+                            std::fprintf(stderr,
+                                         "[ane-share] e5 (macOS 27+): %d chunk + %d flat layer(s) bound to per-client ANED weights under %s\n",
+                                         e5_matched, e5_flat_matched, e5_root.string().c_str());
+                        } else if (flat_files_seen > 0) {
+                            std::fprintf(stderr,
+                                         "[ane-share] e5 (macOS 27+): %d artifact(s) under %s found, but none passed "
+                                         "fail-closed bit-exact verification (ANE re-quantized the weights, or a "
+                                         "non-uniform-LUT model needs the flat LUT kernel) — ANE-Share disabled, "
+                                         "falling back to GPU-only (single-copy NOT verified).\n",
+                                         flat_files_seen, e5_root.string().c_str());
+                        } else if (!e5_paths.empty()) {
+                            std::fprintf(stderr,
+                                         "[ane-share] e5 (macOS 27+): %d candidate artifact(s) under %s, none usable "
+                                         "(parse/layout/verification failed%s) — ANE-Share disabled, falling back to GPU-only.\n",
+                                         static_cast<int>(e5_paths.size()), e5_root.string().c_str(),
+                                         first_parse_err.empty() ? "" : (": " + first_parse_err).c_str());
+                        } else {
+                            std::fprintf(stderr,
+                                         "[ane-share] e5 (macOS 27+): no weights artifact materialized yet for client '%s' "
+                                         "under %s (ANE cache materialization is asynchronous) — ANE-Share disabled, "
+                                         "falling back to GPU-only.\n",
+                                         current_proc_basename().c_str(), e5_root.string().c_str());
+                        }
+                    }
+                } else {
+                    // e5 root absent (older macOS or ANE never compiled for this client): no diagnostic spam;
+                    // the legacy-tier messages above already explain the state.
+                }
+            }
+        }
+
         // Persist atomic .hwx_manifest on complete match so next startup skips all directory scans!
         if (shared_count_ == num_layers) {
+            bool any_flat = false;
+            for (int L = 0; L < num_layers; ++L) if (layers_[L].is_flat) any_flat = true;
             static std::atomic<uint64_t> tmp_seq{0};
             std::string tmp_mf = manifest_path + ".tmp." + std::to_string(getpid()) +
                                  "." + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
             std::ofstream ofs(tmp_mf, std::ios::binary | std::ios::trunc);
             if (ofs) {
-                ofs << "MIHWX2 " << hidden_size << " " << intermediate_size << " "
-                    << num_layers << " " << format_name_ << " " << group_rows_ << " "
-                    << mil_block_rows << " " << conv4d_flag << " " << osver_tok << "\n";
+                if (any_flat) {
+                    // MIE5F1: macOS 27+ e5bundle flat manifest (5-field header; worker sniffs each path).
+                    ofs << "MIE5F1 " << hidden_size << " " << intermediate_size << " "
+                        << num_layers << " " << format_name_ << "\n";
+                } else {
+                    ofs << "MIHWX2 " << hidden_size << " " << intermediate_size << " "
+                        << num_layers << " " << format_name_ << " " << group_rows_ << " "
+                        << mil_block_rows << " " << conv4d_flag << " " << osver_tok << "\n";
+                }
                 for (int L = 0; L < num_layers; ++L) {
                     ofs << L << "\t" << matched_hwx_sizes[L] << "\t" << matched_hwx_paths[L] << "\n";
                 }

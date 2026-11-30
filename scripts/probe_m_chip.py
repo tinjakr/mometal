@@ -14,6 +14,7 @@ Usage:
   python3 scripts/probe_m_chip.py
 """
 import ctypes
+import errno
 import glob
 import mmap
 import os
@@ -137,40 +138,66 @@ def _safe_hwx_mtimes(root="/Library/Caches/com.apple.aned"):
 
 def check_aned_cache():
     root = "/Library/Caches/com.apple.aned"
-    if not os.path.isdir(root):
-        print(f"  [FAIL] {root} does not exist")
-        return False, False
-    if not os.access(root, os.R_OK | os.X_OK):
-        print(f"  [FAIL] Cannot read {root} (EACCES — requires SIP disabled + read ACL)")
-        return False, False
-    hwx_map = _safe_hwx_mtimes(root)
-    print(f"  aned cache root: {root} | readable model.hwx count: {len(hwx_map)}")
-    if not hwx_map:
-        print("  [WARN] No cached model.hwx yet (will re-check after ANE compile test)")
-        return True, True
-    sample = max(hwx_map, key=hwx_map.get)
     try:
-        st = os.stat(sample)
+        st = os.stat(root)
+        exists, err = True, None
     except OSError as e:
-        print(f"  [FAIL] Cannot stat {sample}: {e}")
-        return False, False
-    mode = stat.filemode(st.st_mode)
-    if st.st_size < 4:
-        print(f"  [FAIL] {sample} too small ({st.st_size} bytes)")
-        return False, False
-    try:
-        fd = os.open(sample, os.O_RDONLY)
+        exists, err = False, e
+    if exists:
+        hwxs = glob.glob(f"{root}/*/ModelAssetsCache/**/model.hwx", recursive=True)
+        print(f"  aned cache root: {root} | readable model.hwx count: {len(hwxs)}")
+        if not hwxs:
+            print("  [WARN] No cached model.hwx yet (will re-check after ANE compile test)")
+            return True, True
+        sample = max(hwxs, key=os.path.getmtime)
+        st2 = os.stat(sample)
+        mode = stat.filemode(st2.st_mode)
         try:
-            mm = mmap.mmap(fd, min(st.st_size, 4096), mmap.MAP_SHARED, mmap.PROT_READ)
-            magic = struct.unpack_from("<I", mm, 0)[0]
-            mm.close()
-        finally:
-            os.close(fd)
-        print(f"  [PASS] MAP_SHARED mmap succeeded ({mode}, magic=0x{magic:08x}, sample={os.path.basename(os.path.dirname(sample))}/model.hwx)")
-        return magic == 0xBEEFFACE, False
+            fd = os.open(sample, os.O_RDONLY)
+            try:
+                mm = mmap.mmap(fd, min(st2.st_size, 4096), mmap.MAP_SHARED, mmap.PROT_READ)
+                magic = struct.unpack_from("<I", mm, 0)[0]
+                mm.close()
+            finally:
+                os.close(fd)
+            print(f"  [PASS] MAP_SHARED mmap succeeded ({mode}, magic=0x{magic:08x}, sample={os.path.basename(os.path.dirname(sample))}/model.hwx)")
+            return magic == 0xBEEFFACE, False
+        except OSError as e:
+            print(f"  [FAIL] Cannot MAP_SHARED {sample} ({mode}): {e}")
+            return False, False
+    # stat failed: classify WHY (missing vs locked by the OS).
+    if err is not None and err.errno == errno.EPERM:
+        print(f"  [FAIL] {root} exists but is INACCESSIBLE (EPERM on stat/list) — this macOS build "
+              f"locks the legacy global ANED cache; ANE artifacts moved to the per-client e5bundle cache")
+    else:
+        print(f"  [FAIL] {root} does not exist")
+    # macOS 27+: the per-client e5bundle cache is the live artifact store — verify it instead.
+    return _check_e5_cache(), True
+
+
+def _check_e5_cache():
+    """macOS 27+: per-client ANED e5bundle cache (new 0xDEADBEEF weights container)."""
+    pat = os.path.expanduser("~/Library/Caches/*/com.apple.e5rt.e5bundlecache/*/**/weights/weights.bin")
+    files = glob.glob(pat, recursive=True)
+    if not files:
+        print("  [WARN] no per-client e5bundle weights artifacts under ~/Library/Caches/*/com.apple.e5rt.e5bundlecache yet")
+        return False
+    clients = sorted({os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(f))))) for f in files})
+    sample = max(files, key=os.path.getmtime)
+    st = os.stat(sample)
+    try:
+        with open(sample, "rb") as f:
+            head = f.read(0x60)
+        version, = struct.unpack_from("<I", head, 0)
+        magic, = struct.unpack_from("<I", head, 0x40)
+        ok = magic == 0xDEADBEEF
+        print(f"  [{'PASS' if ok else 'FAIL'}] e5bundle cache: {len(files)} weights.bin across client(s) {clients} | "
+              f"latest: {os.path.relpath(sample, os.path.expanduser('~/Library/Caches'))} "
+              f"({st.st_size} B, {version} section(s), hdr magic=0x{magic:08x})")
+        return ok
     except OSError as e:
-        print(f"  [FAIL] Cannot MAP_SHARED {sample} ({mode}): {e}")
-        return False, False
+        print(f"  [FAIL] Cannot read {sample}: {e}")
+        return False
 
 
 def parse_hwx_chunks(path):
@@ -262,6 +289,65 @@ def pack_group0_bytes(wf, data_off, K, G=8, n_bytes=32):
 def expected_chunk_bytes_hpr(O, K, hpr):
     raw = 64 + (O // 16) * (hpr + (K // 2))
     return ((raw + 63) // 64) * 64
+
+
+def pack_group_words_bytes(data, data_off, K, gi, k0, n_words):
+    """Group-word packing from an in-memory byte buffer (twin of pack_group0_words)."""
+    rb = K // 2
+    byte_k0 = k0 // 2
+    n_bytes = (n_words + 1) // 2
+    out = []
+    for k in range(n_words):
+        w = 0
+        for j in range(8):
+            b = data[data_off + (gi * 8 + j) * rb + byte_k0 + (k // 2)]
+            nib = (b & 0xF) if (k & 1) == 0 else ((b >> 4) & 0xF)
+            w |= nib << (4 * j)
+        out.append(w)
+    return struct.pack(f"<{n_words}I", *out)
+
+
+def parse_e5_sections(buf):
+    """Parse the macOS 27+ ANED e5bundle container. Returns list of (hdr_off, kind, size, off) or None.
+    dword[0] = number of section headers in the file (4 for the single-linear probe, 50 for the
+    16-linear Qwen38 MLP); it is NOT a fixed format version."""
+    if len(buf) < 0x60:
+        return None
+    n_sections, = struct.unpack_from("<I", buf, 0)
+    if struct.unpack_from("<I", buf, 0x40)[0] != 0xDEADBEEF:
+        return None
+    secs = []
+    off = 0
+    while off + 32 <= len(buf):
+        if buf[off:off + 4] == b"\xef\xbe\xad\xde":
+            kind = struct.unpack_from("<I", buf, off + 4)[0]
+            size = struct.unpack_from("<I", buf, off + 8)[0]
+            hoff = struct.unpack_from("<I", buf, off + 16)[0]
+            if hoff + size > len(buf):
+                return None
+            overlap = any(hoff < t[2] + t[3] and t[3] < hoff + size for t in secs)
+            if overlap:
+                return None
+            secs.append((off, kind, size, hoff))
+        off += 4
+    if not secs or len(secs) != n_sections:
+        return None
+    return secs
+
+
+def source_data_offset(wf, mil_offset, need):
+    """Locate the 4-bit data in a compiled weights/weight.bin.
+    macOS 27+ / coremltools: 0xDEADBEEF section container — first section whose payload size is `need`.
+    Legacy mometal: u64 pointer at (mil_offset + 16)."""
+    secs = parse_e5_sections(wf) if len(wf) >= 0x60 else None
+    if secs:
+        for _, kind, size, hoff in secs:
+            if size == need:
+                return hoff
+    try:
+        return struct.unpack_from("<Q", wf, mil_offset + 16)[0]
+    except Exception:
+        return mil_offset
 
 
 def check_ane_4bit_share():
@@ -370,7 +456,22 @@ def check_ane_4bit_share():
                     dn = type(u.preferred_compute_device).__name__.replace("ComputeDevice", "").replace("ML", "")
                     devs[dn] = devs.get(dn, 0) + 1
 
-            before = _safe_hwx_mtimes() if aned_readable else {}
+            def scan_artifacts():
+                """Both legacy (model.hwx) and macOS 27+ per-client e5bundle (weights.bin) roots."""
+                found = {}
+                for p in glob.glob("/Library/Caches/com.apple.aned/*/ModelAssetsCache/**/model.hwx", recursive=True):
+                    try:
+                        found[p] = os.path.getmtime(p)
+                    except OSError:
+                        pass
+                for p in glob.glob(os.path.expanduser("~/Library/Caches/*/com.apple.e5rt.e5bundlecache/*/**/weights/weights.bin"), recursive=True):
+                    try:
+                        found[p] = os.path.getmtime(p)
+                    except OSError:
+                        pass
+                return found
+
+            before = scan_artifacts()
             cm = ct.models.CompiledMLModel(mlc, compute_units=ct.ComputeUnit.CPU_AND_NE)
             x_in = (rng.standard_normal((1, K, 1, R) if is_c4d else (R, K)) * 0.1).astype(np.float16)
             for _ in range(3):
@@ -383,69 +484,126 @@ def check_ane_4bit_share():
             med_ms = sorted(ts)[len(ts) // 2]
             tops = (2 * R * O * K) / (med_ms * 1e-3) / 1e12
 
-            after = _safe_hwx_mtimes() if aned_readable else {}
+            time.sleep(1.0)  # ANED materializes per-client weights asynchronously
+            after = scan_artifacts()
             changed = [p for p, mt in after.items() if p not in before or mt > before[p]]
             hwx = sorted(changed, key=lambda p: after[p], reverse=True)[0] if changed else None
+            if hwx is None:
+                # Compile hit the ANE cache: no fresh artifact. Fall back to the newest
+                # size-plausible artifact (payload ~ O*K/2 4-bit + small container overhead).
+                lo, hi = int(0.9 * O * K / 2), int(1.25 * O * K)
+                cands = [p for p in after if lo <= os.path.getsize(p) <= hi]
+                hwx = sorted(cands, key=lambda p: after[p], reverse=True)[0] if cands else None
 
             bit_exact = False
             b_per_wt = 0.0
             hdr_found = None
             g_found = None
             if hwx:
-                buf, kts = parse_hwx_chunks(hwx)
+                buf = open(hwx, "rb").read()
                 b_per_wt = len(buf) / (O * K)
-                with open(os.path.join(mlc, "model.mil"), "r", encoding="utf-8") as mf:
-                    mil = mf.read()
-                with open(os.path.join(mlc, "weights/weight.bin"), "rb") as wfh:
-                    wf = wfh.read()
-                mm = re.search(
-                    r"(?:data|indices) = tensor<(?:int4|uint4), \[\d+, \d+(?:, 1, 1)?\]>\("
-                    r"BLOBFILE\(path = string\(.@model_path/weights/weight\.bin.\), offset = uint64\((\d+)\)\)\)",
-                    mil,
-                )
-                if mm:
-                    data_off, = struct.unpack_from("<Q", wf, int(mm.group(1)) + 16)
-                    fp0_by_g = {
-                        8: pack_group0_bytes(wf, data_off, K, G=8, n_bytes=32),
-                        32: pack_group0_bytes(wf, data_off, K, G=32, n_bytes=32),
-                    }
-                    for offs, cb in kts:
-                        for G in (32, 8) if is_c4d else (8, 32):
-                            fp0 = fp0_by_g[G]
-                            for hpr in (2, 3, 0):
-                                hb = G * hpr
-                                exp = expected_chunk_bytes_hpr(O, K, hpr)
-                                w0_off = offs[0] + 64 + hb
-                                if cb == exp and w0_off + 32 <= len(buf) and buf[w0_off:w0_off + 32] == fp0:
-                                    lut_ok = True
-                                    if is_nf4:
-                                        lut_ok = all(buf[o:o + 32] == nf4_lut_bytes for o in offs)
-                                    if lut_ok:
-                                        bit_exact = True
-                                        hdr_found = hb
-                                        g_found = G
-                                        break
+                is_e5 = len(buf) > 0x60 and struct.unpack_from("<I", buf, 0x40)[0] == 0xDEADBEEF
+                if is_e5:
+                    # macOS 27+ per-client e5bundle (0xDEADBEEF section container)
+                    secs = parse_e5_sections(buf)
+                    if secs is None:
+                        hdr_found = "e5-bad"
+                    else:
+                        payload_offs = [s for s in secs if s[2] == (O * K) // 2]
+                        if not payload_offs:
+                            hdr_found = "e5-nopayload"
+                        else:
+                            po = payload_offs[0][3]
+                            mil = open(os.path.join(mlc, "model.mil")).read()
+                            wf = open(os.path.join(mlc, "weights/weight.bin"), "rb").read()
+                            mm = re.search(
+                                r"(?:data|indices) = tensor<(?:int4|uint4), \[\d+, \d+(?:, 1, 1)?\]>\("
+                                r"BLOBFILE\(path = string\(.@model_path/weights/weight\.bin.\), offset = uint64\((\d+)\)\)",
+                                mil,
+                            )
+                            if mm:
+                                data_off = source_data_offset(wf, int(mm.group(1)), (O * K) // 2)
+                                n_groups = O // 8
+                                spot = [n_groups // 2, n_groups - 1]
+
+                                def src_words(g, k0, n):
+                                    return pack_group_words_bytes(wf, data_off, K, g, k0, n)
+
+                                # Flat [O][K/2] row-major payload (macOS 27.2): group g at (g*8)*(K/2)
+                                if data_off is not None and \
+                                        pack_group_words_bytes(buf, po, K, 0, 0, 8) == src_words(0, 0, 8) and \
+                                        all(pack_group_words_bytes(buf, po, K, g, K - 8, 8) == src_words(g, K - 8, 8)
+                                            for g in spot):
+                                    hdr_found = "e5-flat"
+                                    bit_exact = True
+                            if not bit_exact and hdr_found is None:
+                                hdr_found = "e5-mismatch"
+                else:
+                    buf_x, kts = parse_hwx_chunks(hwx)
+                    with open(os.path.join(mlc, "model.mil"), "r", encoding="utf-8") as mf:
+                        mil = mf.read()
+                    with open(os.path.join(mlc, "weights/weight.bin"), "rb") as wfh:
+                        wf = wfh.read()
+                    mm = re.search(
+                        r"(?:data|indices) = tensor<(?:int4|uint4), \[\d+, \d+(?:, 1, 1)?\]>\("
+                        r"BLOBFILE\(path = string\(.@model_path/weights/weight\.bin.\), offset = uint64\((\d+)\)\)",
+                        mil,
+                    )
+                    if mm:
+                        data_off, = struct.unpack_from("<Q", wf, int(mm.group(1)) + 16)
+                        fp0_by_g = {
+                            8: pack_group0_bytes(wf, data_off, K, G=8, n_bytes=32),
+                            32: pack_group0_bytes(wf, data_off, K, G=32, n_bytes=32),
+                        }
+                        for offs, cb in kts:
+                            for G in (32, 8) if is_c4d else (8, 32):
+                                fp0 = fp0_by_g[G]
+                                for hpr in (2, 3, 0):
+                                    hb = G * hpr
+                                    exp = expected_chunk_bytes_hpr(O, K, hpr)
+                                    w0_off = offs[0] + 64 + hb
+                                    if cb == exp and w0_off + 32 <= len(buf) and buf[w0_off:w0_off + 32] == fp0:
+                                        lut_ok = True
+                                        if is_nf4:
+                                            lut_ok = all(buf[o:o + 32] == nf4_lut_bytes for o in offs)
+                                        if lut_ok:
+                                            bit_exact = True
+                                            hdr_found = hb
+                                            g_found = G
+                                            break
                             if bit_exact:
                                 break
                         if bit_exact:
                             break
+                            if bit_exact:
+                                break
 
-            if not aned_readable:
-                status = "aned cache unreadable (SIP/ACL)"
+            if hwx is None:
+                status = "artifact NOT discovered (discovery failure — see cache check above; layout check not run)"
+            elif hdr_found == "e5-flat":
+                if bit_exact:
+                    status = ("PASS (1-copy ready! bit-exact flat [O][K/2] payload — bound by the ane_flat_* "
+                              "Metal kernels; verify numerically with scripts/flat_e2e.mm)")
+                    if mode in ("lut4_a8", "nf4_a8", "nf4_c4d"):
+                        any_universal_passed = True
+                else:
+                    status = "layout mismatch (flat payload, nibbles not bit-exact vs source)"
             elif bit_exact:
                 status = f"PASS (1-copy ready, G={g_found}!)"
                 if mode in ("lut4_a8", "nf4_a8", "nf4_c4d"):
                     any_universal_passed = True
-            elif hwx is None:
-                status = "FAIL (no model.hwx captured)"
+            elif hdr_found in ("e5-bad", "e5-nopayload", "e5-mismatch"):
+                status = "layout mismatch (unrecognized e5 container layout)"
             elif b_per_wt > 0.9:
                 status = "2x INT8 promoted"
             else:
                 status = "layout mismatch"
             print(
                 f"  [{mode:8s}] {med_ms:5.2f} ms ({tops:5.2f} TOPS) | {b_per_wt:.2f} B/wt | "
-                f"G={str(g_found):>4s} hdr={str(hdr_found):>4s} | placement={devs} | {status}"
+                f"G={str(g_found):>4s} hdr={str(hdr_found):>12s} | placement={devs} | {status}"
             )
+            if hwx is not None:
+                print(f"           artifact: {hwx}")
     finally:
         for mlc in compiled_mlcs:
             shutil.rmtree(mlc, ignore_errors=True)

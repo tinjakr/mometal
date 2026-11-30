@@ -18,6 +18,8 @@ struct AneShareLayer {
     id buf_lut16 = nil;        // shared half[16 * 16] (512 B): verified 16-entry fp16 LUT per linear li=0..15
     bool is_lut4 = false;      // true for uniform lut4 or non-uniform nf4_lut4_a8
     bool is_nonuniform_lut = false; // true when LUT != [0..7, -8..-1] (e.g. NF4)
+    bool is_flat = false;              // macOS 27+ e5bundle flat [O][K/2] row-major two's-complement payload
+    uint32_t lin_flat_base_w[16] = {}; // per-linear flat payload word offset (valid when is_flat)
     uint32_t hidden_size = 0;
     uint32_t intermediate_size = 0;
     uint32_t sub_size = 0;

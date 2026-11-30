@@ -5870,7 +5870,9 @@ struct AneShareParams {
     uint n_subblocks;     // number of MLP sub-blocks (1..4, e.g. 4)
     uint lin_base_w[16];  // word offset of chunk[0] for linear_0..15
     uint lin_chunk_w[16]; // chunk_bytes / 4 for linear_0..15
-    uint lin_hdr_w[16];   // per-linear group header in 32-bit words: G=8 {6,4,0}, G=32 {24,16,0}
+    uint lin_hdr_w[16];   // per-linear group header in 32-bit words: 6 (24B asym), 4 (16B sym/lut4), 0 (lut4 unfused)
+    uint ane_flat;        // 0 = __KERN 16-chunk layout; 1 = flat [O][K/2] row-major (macOS 27+ e5bundle)
+    uint lin_flat_base_w[16]; // flat payload word offset for linear_0..15 (valid when ane_flat == 1)
 };
 
 // Optional PSO specialization constants (default/undefined falls back transparently to AneShareParams)
@@ -7278,6 +7280,276 @@ kernel void ane_hf4_swiglu_tiled32(
     threadgroup half sBu[2][32][36];
     ane_swiglu_tiled32_impl<false>(W, SO, X, Y, p, sA, sBg, sBu, nullptr, nullptr, tgid, tid, lane, sg);
 }
+
+// ============================================================================
+// 8z. macOS 27+ e5bundle FLAT single-copy: the ANED per-client cache stores the
+//     4-bit weights as flat row-major [O][K/2] two's-complement u4 (low nibble
+//     first) in ~/Library/Caches/<client>/com.apple.e5rt.e5bundlecache/.../
+//     weights/weights.bin.  These kernels read that payload DIRECTLY (row o at
+//     base + o*(K/8 words)) — same MAP_SHARED pages as ANE, zero repacking.
+//     Decode = ane_dq4_f16 (XOR 0x88) with per-row {scale, offset} folding into
+//     the B tile, exactly like the ane_hf4_* family (SO layout unchanged).
+// ============================================================================
+
+// Grid: (ceil_div(INTER, 64), ceil_div(M, 64), 2), TG: (128, 1, 1).  z: 0=gate, 1=up.
+kernel void ane_flat_gateup_tiled(
+    const device uint*          W        [[buffer(0)]],
+    const device float2*        SO       [[buffer(1)]],
+    const device half*          X        [[buffer(2)]], // [M, HID] FP16
+    device float*               gate_out [[buffer(3)]], // [M, INTER] FP32
+    device float*               up_out   [[buffer(4)]], // [M, INTER] FP32
+    constant AneShareParams&    p        [[buffer(5)]],
+    uint3 tgid                           [[threadgroup_position_in_grid]],
+    uint  tid                            [[thread_index_in_threadgroup]],
+    uint  lane                           [[thread_index_in_simdgroup]],
+    uint  sg                             [[simdgroup_index_in_threadgroup]]
+) {
+    const uint HID   = (is_function_constant_defined(FC_ANE_HID)   && FC_ANE_HID   != 0u) ? FC_ANE_HID   : p.HID;
+    const uint INTER = (is_function_constant_defined(FC_ANE_INTER) && FC_ANE_INTER != 0u) ? FC_ANE_INTER : p.INTER;
+    const uint SUB   = (is_function_constant_defined(FC_ANE_SUB)   && FC_ANE_SUB   != 0u) ? FC_ANE_SUB   : p.SUB;
+    const uint KW     = HID >> 3;   // words per gate/up weight row
+
+    const uint m0 = tgid.y * 64u;
+    const uint n0 = tgid.x * 64u;
+    if (m0 >= p.M || n0 >= INTER) return;
+
+    threadgroup half sA[64][36];
+    threadgroup half sB[64][36]; // row-major [n_loc][k_loc] -> hw transpose load
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i)
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint sg_m  = (sg >> 1) * 32u;
+    const uint sg_n  = (sg & 1u) * 32u;
+    const uint r_loc = tid >> 1;
+    const uint h_idx = tid & 1u;
+    const uint c_blk = h_idx * 16u;
+
+    const uint gm_ld = m0 + r_loc;
+    const uint gn_ld = n0 + r_loc;
+    const bool gm_ok = gm_ld < p.M;
+    const bool gn_ok = gn_ld < INTER;
+
+    // Flat output-row -> (linear, local row) mapping: SUB rows per sub-block linear.
+    const uint gn_c   = gn_ok ? gn_ld : 0u;
+    const uint sb     = gn_c / SUB;
+    const uint local  = gn_c - sb * SUB;
+    const uint li     = sb * 4u + tgid.z; // 0=gate, 1=up (per sub-block)
+    const device uint* w_base = W + (ulong)p.lin_flat_base_w[li] + (ulong)local * KW;
+    const device half* x_base = X + (ulong)(gm_ok ? gm_ld : 0u) * HID;
+
+    float2 so = SO[tgid.z * INTER + gn_c];
+    half sc_h = half(so.x);
+    half bi_h = half(-(so.y - 1024.0f) * so.x);
+
+    threadgroup half4* sa_dst = (threadgroup half4*)(&sA[r_loc][c_blk]);
+    threadgroup half4* sb_dst = (threadgroup half4*)(&sB[r_loc][c_blk]);
+
+    for (uint k0 = 0u; k0 < HID; k0 += 32u) {
+        if (gm_ok) {
+            const device half4* xp = (const device half4*)(x_base + k0 + c_blk);
+            sa_dst[0] = xp[0]; sa_dst[1] = xp[1]; sa_dst[2] = xp[2]; sa_dst[3] = xp[3];
+        } else {
+            sa_dst[0] = half4(0.0h); sa_dst[1] = half4(0.0h); sa_dst[2] = half4(0.0h); sa_dst[3] = half4(0.0h);
+        }
+        if (gn_ok) {
+            uint2 uq = *((const device uint2*)(w_base + (k0 >> 3) + h_idx * 2u));
+            uint ws[2] = {uq.x, uq.y};
+            #pragma clang loop unroll(full)
+            for (uint w = 0u; w < 2u; ++w) {
+                uint u = ws[w] ^ 0x88888888u; // two's-complement u4 -> +8-offset form
+                half2 h0 = fma(as_type<half2>(( u        & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+                half2 h1 = fma(as_type<half2>(((u >> 4)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+                half2 h2 = fma(as_type<half2>(((u >> 8)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+                half2 h3 = fma(as_type<half2>(((u >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+                sb_dst[w * 2u + 0u] = half4(h0.x, h1.x, h2.x, h3.x);
+                sb_dst[w * 2u + 1u] = half4(h0.y, h1.y, h2.y, h3.y);
+            }
+        } else {
+            sb_dst[0] = half4(0.0h); sb_dst[1] = half4(0.0h); sb_dst[2] = half4(0.0h); sb_dst[3] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a[4], b[4];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) simdgroup_load(a[i], &sA[sg_m + 8u * i][kk], 36);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) simdgroup_load(b[j], &sB[sg_n + 8u * j][kk], 36, ulong2(0, 0), true);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i)
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* Y = (tgid.z == 0u) ? gate_out : up_out;
+    uint qid = lane >> 2;
+    uint fm  = (qid & 4u) + ((lane >> 1) & 3u);
+    uint fn  = (qid & 2u) * 2u + (lane & 1u) * 2u;
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        uint gm = m0 + sg_m + 8u * i + fm;
+        if (gm < p.M) {
+            device float* yr = Y + (ulong)gm * INTER;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                uint gn = n0 + sg_n + 8u * j + fn;
+                if (gn + 1u < INTER) {
+                    *(device float2*)(yr + gn) =
+                        float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
+                } else if (gn < INTER) {
+                    yr[gn] = acc[i][j].thread_elements()[0];
+                }
+            }
+        }
+    }
+}
+
+// Grid: (ceil_div(HID, 64), ceil_div(M, 64), sk) with sk dividing n_q = 2*n_subblocks,
+// TG: (128, 1, 1).  Sums its q-slices into partY[tgid.z] (reduce kernel follows).
+kernel void ane_flat_down_tiled_sk(
+    const device uint*          W     [[buffer(0)]],
+    const device float2*        SO    [[buffer(1)]],
+    const device half*          X     [[buffer(2)]], // [M, INTER] FP16 act
+    device float*               partY [[buffer(3)]], // [sk][M, HID] FP32
+    constant AneShareParams&    p     [[buffer(4)]],
+    uint3 tgid                        [[threadgroup_position_in_grid]],
+    uint3 n_tg                        [[threadgroups_per_grid]],
+    uint  tid                         [[thread_index_in_threadgroup]],
+    uint  lane                        [[thread_index_in_simdgroup]],
+    uint  sg                          [[simdgroup_index_in_threadgroup]]
+) {
+    const uint HID   = (is_function_constant_defined(FC_ANE_HID)   && FC_ANE_HID   != 0u) ? FC_ANE_HID   : p.HID;
+    const uint INTER = (is_function_constant_defined(FC_ANE_INTER) && FC_ANE_INTER != 0u) ? FC_ANE_INTER : p.INTER;
+    const uint DK    = (is_function_constant_defined(FC_ANE_DK)    && FC_ANE_DK    != 0u) ? FC_ANE_DK    : p.DK;
+    const uint NSB   = (is_function_constant_defined(FC_ANE_NSB)   && FC_ANE_NSB   != 0u) ? FC_ANE_NSB   : p.n_subblocks;
+    const uint DKW    = DK >> 3;   // words per down weight row (K = DK per slice)
+
+    const uint m0 = tgid.y * 64u;
+    const uint n0 = tgid.x * 64u;
+    if (m0 >= p.M || n0 >= HID || DK == 0u) return;
+
+    const uint n_q      = NSB * 2u;
+    const uint sk       = max(1u, n_tg.z);
+    const uint q_per_sk = (n_q + sk - 1u) / sk;
+    const uint q_start  = tgid.z * q_per_sk;
+    const uint q_end    = min(n_q, q_start + q_per_sk);
+
+    threadgroup half sA[64][36];
+    threadgroup half sB[64][36]; // row-major [n_loc][k_loc]
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i)
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint sg_m  = (sg >> 1) * 32u;
+    const uint sg_n  = (sg & 1u) * 32u;
+    const uint r_loc = tid >> 1;
+    const uint h_idx = tid & 1u;
+    const uint c_blk = h_idx * 16u;
+
+    const uint gm_ld = m0 + r_loc;
+    const uint gn_ld = n0 + r_loc;
+    const bool gm_ok = gm_ld < p.M;
+    const bool gn_ok = gn_ld < HID;
+    const uint gn_c  = gn_ok ? gn_ld : 0u;
+
+    const device half* x_row = X + (ulong)(gm_ok ? gm_ld : 0u) * INTER;
+
+    for (uint q = q_start; q < q_end; ++q) {
+        const uint li     = (q >> 1) * 4u + 2u + (q & 1u); // down_a / down_b per sub-block
+        const uint local  = gn_c;                          // down rows: O = HID, no sub-block split
+        const device uint* w_base = W + (ulong)p.lin_flat_base_w[li] + (ulong)local * DKW;
+        const device half* x_base = x_row + (ulong)q * DK;
+
+        float2 so = SO[2u * INTER + q * HID + gn_c];
+        half sc_h = gn_ok ? half(so.x) : half(0.0h);
+        half bi_h = gn_ok ? half(-(so.y - 1024.0f) * so.x) : half(0.0h);
+
+        threadgroup half4* sa_dst = (threadgroup half4*)(&sA[r_loc][c_blk]);
+        threadgroup half4* sb_dst = (threadgroup half4*)(&sB[r_loc][c_blk]);
+
+        for (uint k0 = 0u; k0 < DK; k0 += 32u) {
+            if (gm_ok) {
+                const device half4* xp = (const device half4*)(x_base + k0 + c_blk);
+                sa_dst[0] = xp[0]; sa_dst[1] = xp[1]; sa_dst[2] = xp[2]; sa_dst[3] = xp[3];
+            } else {
+                sa_dst[0] = half4(0.0h); sa_dst[1] = half4(0.0h); sa_dst[2] = half4(0.0h); sa_dst[3] = half4(0.0h);
+            }
+            if (gn_ok) {
+                uint2 uq = *((const device uint2*)(w_base + (k0 >> 3) + h_idx * 2u));
+                uint ws[2] = {uq.x, uq.y};
+                #pragma clang loop unroll(full)
+                for (uint w = 0u; w < 2u; ++w) {
+                    uint u = ws[w] ^ 0x88888888u;
+                    half2 h0 = fma(as_type<half2>(( u        & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+                    half2 h1 = fma(as_type<half2>(((u >> 4)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+                    half2 h2 = fma(as_type<half2>(((u >> 8)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+                    half2 h3 = fma(as_type<half2>(((u >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+                    sb_dst[w * 2u + 0u] = half4(h0.x, h1.x, h2.x, h3.x);
+                    sb_dst[w * 2u + 1u] = half4(h0.y, h1.y, h2.y, h3.y);
+                }
+            } else {
+                sb_dst[0] = half4(0.0h); sb_dst[1] = half4(0.0h); sb_dst[2] = half4(0.0h); sb_dst[3] = half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_half8x8 a[4], b[4];
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) simdgroup_load(a[i], &sA[sg_m + 8u * i][kk], 36);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) simdgroup_load(b[j], &sB[sg_n + 8u * j][kk], 36, ulong2(0, 0), true);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i)
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    uint qid = lane >> 2;
+    uint fm  = (qid & 4u) + ((lane >> 1) & 3u);
+    uint fn  = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const ulong sk_off = (ulong)tgid.z * ((ulong)p.M * HID);
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        uint gm = m0 + sg_m + 8u * i + fm;
+        if (gm < p.M) {
+            device float* yr = partY + sk_off + (ulong)gm * HID;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                uint gn = n0 + sg_n + 8u * j + fn;
+                if (gn + 1u < HID) {
+                    *(device float2*)(yr + gn) =
+                        float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
+                } else if (gn < HID) {
+                    yr[gn] = acc[i][j].thread_elements()[0];
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8b. Universal Single-Copy Non-Uniform LUT4 (NF4 / arbitrary 16-entry FP16 LUT)
+//     Reads the verified half[16] LUT directly from hwx_buf chunk header bytes [0..31]
+//     (ZERO extra buffer bindings -> exact drop-in ABI with ane_hf4_*!),
+//     expanding once per TG into a 1 KB threadgroup half2 s_lut2[256] byte-pair table
+//     for single-load 2-nibble dequant (zero simd_shuffle stalls, zero extra SRAM on M=8!).
+// ============================================================================
 
 kernel void ane_hf4_down_tiled32_sk(
     const device uint* W [[buffer(0)]], const device float2* SO [[buffer(1)]],
