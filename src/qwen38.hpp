@@ -559,6 +559,19 @@ private:
     id pso_qmm_q4_tiled_ = nil;
     id pso_qmm_q4_tiled_f16x_ = nil;
     id pso_qmm_q4_tiled_f16x_a16_ = nil;
+    // Metal 4 direct half x uint4b GEMMs (shaders/m4_matmul.metal *_m4_u4); nil -> dequant m4 / Metal 3 kernels
+    id pso_m4u_sums_ = nil;      // m4_group_sums_f16x pre-pass
+    id pso_m4u_tiled_ = nil;     // qmm_q4_g64_tiled_f16x_m4_u4
+    id pso_m4u_swiglu_ = nil;    // qmm_q4_g64_swiglu_f16x_m4_u4
+    id buf_m4u_sx_ = nil;        // private fp32 ring: M4U_SX_SLOTS x [M, K/64] per-group row sums of X
+    size_t m4u_sx_slot_bytes_ = 0;
+    uint32_t m4u_sx_slot_ = 0;
+    bool m4u_selftest();
+    bool m4u_shape_ok(uint32_t out_dim, uint32_t in_dim) const {
+        return pso_m4u_tiled_ != nil && in_dim >= 64u && (in_dim % 64u) == 0u && out_dim >= 128u && (out_dim % 128u) == 0u;
+    }
+    // Encodes the SX pre-pass for X[M, K] plus the barrier that orders it before the GEMM; returns the SX offset.
+    size_t encode_m4u_group_sums(id enc, id x_buf, size_t x_off, uint32_t M, uint32_t K);
     id pso_qmm_q4_tiled_lmhead_max_f16x_ = nil;
     id pso_qmm_q4_tiled_lmhead_max_f16x_a16_ = nil;
     id pso_qmm_q4_swiglu_f16x_ = nil;

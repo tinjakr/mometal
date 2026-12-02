@@ -1449,6 +1449,27 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                     if (need_sw_other_a16)  pso_qmm_q4_swiglu_f16x_a16_           = m4_sw_a16;
                     if (need_lmh_base)      pso_qmm_q4_tiled_lmhead_max_f16x_     = m4_lmh_base;
                     if (need_lmh_a16)       pso_qmm_q4_tiled_lmhead_max_f16x_a16_ = m4_lmh_a16;
+
+                    // Direct half x uint4b GEMMs (no dequantized tile): optional on top of the kernels above.
+                    // Alignment-agnostic, so one PSO serves aligned and unaligned tensors. Any compile error
+                    // or CPU-parity mismatch leaves them nil and the dequant m4 kernels stay in use.
+                    const char* d_u4 = std::getenv("MOMETAL_DISABLE_M4_U4");
+                    if (!(d_u4 && std::string(d_u4) == "1")) {
+                        try {
+                            pso_m4u_sums_   = ctx_.pipeline("m4_matmul", "m4_group_sums_f16x");
+                            pso_m4u_tiled_  = ctx_.pipeline("m4_matmul", "qmm_q4_g64_tiled_f16x_m4_u4");
+                            pso_m4u_swiglu_ = ctx_.pipeline("m4_matmul", "qmm_q4_g64_swiglu_f16x_m4_u4");
+                            if (pso_m4u_sums_ == nil || pso_m4u_tiled_ == nil || pso_m4u_swiglu_ == nil) {
+                                throw std::runtime_error("PSO unavailable");
+                            }
+                            if (!m4u_selftest()) throw std::runtime_error("CPU parity self-test failed");
+                        } catch (const std::exception& e) {
+                            std::fprintf(stderr, "[metal4] direct-u4 GEMM disabled (%s); using dequant m4 kernels\n", e.what());
+                            pso_m4u_sums_ = nil;
+                            pso_m4u_tiled_ = nil;
+                            pso_m4u_swiglu_ = nil;
+                        }
+                    }
                 } else {
                     std::fprintf(stderr, "[metal4] Failed to resolve m4_matmul PSO(s); falling back to Metal 3.0\n");
                     metal4_nax_active_ = false;
@@ -3023,6 +3044,141 @@ void Qwen38Model::encode_qmm_q4(
         threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 }
 
+// Pre-pass for the direct-u4 GEMMs: SX[m, g] = sum_k X[m, 64g + k] (fp32), written into a rotating scratch
+// slot. Back-to-back GEMMs are not separated by a barrier, so the next call's pre-pass may run concurrently
+// with this call's GEMM; rotating slots keeps it from rewriting the slot being read. The barrier emitted here
+// orders pre-pass -> GEMM (and guarantees a slot is only reused after its reader has finished).
+size_t Qwen38Model::encode_m4u_group_sums(id enc_id, id x_buf, size_t x_off, uint32_t M, uint32_t K) {
+    id<MTLComputeCommandEncoder> enc = enc_id;
+    constexpr uint32_t M4U_SX_SLOTS = 4u;
+    const uint32_t KG = K / 64u;
+    const size_t need = static_cast<size_t>(M) * KG * sizeof(float);
+    if (buf_m4u_sx_ == nil || m4u_sx_slot_bytes_ < need) {
+        // Commands already encoded keep the previous buffer alive (retained by their command buffer).
+        m4u_sx_slot_bytes_ = ((std::max<size_t>(need, 1u << 20) + 16383u) / 16384u) * 16384u;
+        buf_m4u_sx_ = ctx_.alloc_private(m4u_sx_slot_bytes_ * M4U_SX_SLOTS);
+    }
+    const size_t sx_off = static_cast<size_t>(m4u_sx_slot_++ % M4U_SX_SLOTS) * m4u_sx_slot_bytes_;
+    const QmmParams p{M, 0u, K, 0u};
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4u_sums_];
+    [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)buf_m4u_sx_ offset:sx_off atIndex:1];
+    [enc setBytes:&p length:sizeof(p) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(KG, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    return sx_off;
+}
+
+// Load-time parity check of the direct-u4 kernels against an fp64 CPU reference: ragged M, residual add,
+// a K that needs two bias chunks, and odd byte offsets for weights / scales / biases (as in real MLX
+// safetensors). Guards against driver or API behaviour changes; a mismatch disables the path.
+bool Qwen38Model::m4u_selftest() {
+    const uint32_t M = 70, N = 128, K = 64u * 70u, KG = K / 64u;
+    const size_t w_off = 1, s_off = 1, b_off = 3;
+    auto shared = [&](size_t n) { return (id<MTLBuffer>)ctx_.alloc_shared(n); };
+    id<MTLBuffer> bW[2], bS[2], bB[2];
+    for (int j = 0; j < 2; ++j) {
+        bW[j] = shared(static_cast<size_t>(N) * K / 2 + 16);
+        bS[j] = shared(static_cast<size_t>(N) * KG * 2 + 16);
+        bB[j] = shared(static_cast<size_t>(N) * KG * 2 + 16);
+        if (!bW[j] || !bS[j] || !bB[j]) return false;
+    }
+    id<MTLBuffer> bX  = shared(static_cast<size_t>(M) * K * 2);
+    id<MTLBuffer> bSX = shared(static_cast<size_t>(M) * KG * 4);
+    id<MTLBuffer> bY  = shared(static_cast<size_t>(M) * N * 4);
+    id<MTLBuffer> bYh = shared(static_cast<size_t>(M) * N * 2);
+    if (!bX || !bSX || !bY || !bYh) return false;
+
+    uint32_t rs = 0x9E3779B9u;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; };
+    auto unit = [&]() { return static_cast<float>(rnd() & 0xFFFFu) / 65535.0f; };
+    auto to_bf16 = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return static_cast<uint16_t>(u >> 16); };
+    auto from_bf16 = [](const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); uint32_t u = static_cast<uint32_t>(v) << 16;
+                                            float f; std::memcpy(&f, &u, 4); return static_cast<double>(f); };
+    for (int j = 0; j < 2; ++j) {
+        uint8_t* w = static_cast<uint8_t*>([bW[j] contents]) + w_off;
+        uint8_t* s = static_cast<uint8_t*>([bS[j] contents]) + s_off;
+        uint8_t* b = static_cast<uint8_t*>([bB[j] contents]) + b_off;
+        for (size_t i = 0; i < static_cast<size_t>(N) * K / 2; ++i) w[i] = static_cast<uint8_t>(rnd());
+        for (size_t i = 0; i < static_cast<size_t>(N) * KG; ++i) {
+            const uint16_t sv = to_bf16(0.001f + 0.009f * unit()), bv = to_bf16(-0.08f + 0.06f * unit());
+            std::memcpy(s + 2 * i, &sv, 2);
+            std::memcpy(b + 2 * i, &bv, 2);
+        }
+    }
+    __fp16* x = static_cast<__fp16*>([bX contents]);
+    for (size_t i = 0; i < static_cast<size_t>(M) * K; ++i) x[i] = static_cast<__fp16>((unit() * 2.0f - 1.0f) * 0.05f);
+    float* y = static_cast<float*>([bY contents]);
+    for (size_t i = 0; i < static_cast<size_t>(M) * N; ++i) y[i] = 1.0f;   // exercises add_residual
+
+    const QmmParams p_res{M, N, K, 1u}, p_sw{M, N, K, 0u};
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4u_sums_];
+        [enc setBuffer:bX offset:0 atIndex:0];
+        [enc setBuffer:bSX offset:0 atIndex:1];
+        [enc setBytes:&p_sw length:sizeof(p_sw) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(KG, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4u_tiled_];
+        [enc setBuffer:bW[0] offset:w_off atIndex:0];
+        [enc setBuffer:bS[0] offset:s_off atIndex:1];
+        [enc setBuffer:bB[0] offset:b_off atIndex:2];
+        [enc setBuffer:bX offset:0 atIndex:3];
+        [enc setBuffer:bY offset:0 atIndex:4];
+        [enc setBytes:&p_res length:sizeof(p_res) atIndex:5];
+        [enc setBuffer:bSX offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(N / 128u, ceil_div(M, 64u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4u_swiglu_];
+        for (int j = 0; j < 2; ++j) {
+            [enc setBuffer:bW[j] offset:w_off atIndex:3 * j];
+            [enc setBuffer:bS[j] offset:s_off atIndex:3 * j + 1];
+            [enc setBuffer:bB[j] offset:b_off atIndex:3 * j + 2];
+        }
+        [enc setBuffer:bX offset:0 atIndex:6];
+        [enc setBuffer:bYh offset:0 atIndex:7];
+        [enc setBytes:&p_sw length:sizeof(p_sw) atIndex:8];
+        [enc setBuffer:bSX offset:0 atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(N / 128u, ceil_div(M, 64u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) return false;
+    }
+
+    auto linear = [&](int j, uint32_t m, uint32_t n) {
+        const uint8_t* w = static_cast<const uint8_t*>([bW[j] contents]) + w_off;
+        const uint8_t* s = static_cast<const uint8_t*>([bS[j] contents]) + s_off;
+        const uint8_t* b = static_cast<const uint8_t*>([bB[j] contents]) + b_off;
+        double a = 0.0;
+        for (uint32_t g = 0; g < KG; ++g) {
+            const double sc = from_bf16(s + 2 * (static_cast<size_t>(n) * KG + g));
+            const double bi = from_bf16(b + 2 * (static_cast<size_t>(n) * KG + g));
+            for (uint32_t k = g * 64u; k < g * 64u + 64u; ++k) {
+                const uint8_t by = w[static_cast<size_t>(n) * (K / 2) + k / 2];
+                const uint32_t q = (k & 1u) ? (by >> 4) : (by & 15u);
+                a += (static_cast<double>(q) * sc + bi) * static_cast<double>(x[static_cast<size_t>(m) * K + k]);
+            }
+        }
+        return a;
+    };
+    const __fp16* yh = static_cast<const __fp16*>([bYh contents]);
+    double err_t = 0.0, ref_t = 0.0, err_s = 0.0, ref_s = 0.0;
+    for (uint32_t m = 0; m < M; m += 3u) {          // covers full and ragged M tiles
+        for (uint32_t n = 0; n < N; n += 5u) {
+            const double g = linear(0, m, n), u = linear(1, m, n);
+            const double rt = 1.0 + g, rsw = g / (1.0 + std::exp(-g)) * u;
+            err_t = std::max(err_t, std::fabs(rt - static_cast<double>(y[static_cast<size_t>(m) * N + n])));
+            ref_t = std::max(ref_t, std::fabs(rt));
+            err_s = std::max(err_s, std::fabs(rsw - static_cast<double>(yh[static_cast<size_t>(m) * N + n])));
+            ref_s = std::max(ref_s, std::fabs(rsw));
+        }
+    }
+    return ref_t > 0.0 && ref_s > 0.0 && (err_t / ref_t) < 1e-4 && (err_s / ref_s) < 5e-3;
+}
+
 void Qwen38Model::encode_qmm_q4_f16x(
     id enc_id, const Q4Weight& w, id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M, bool add_res
 ) {
@@ -3148,6 +3304,23 @@ void Qwen38Model::encode_qmm_q4_f16x(
         [enc setBytes:&p length:sizeof(p) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 16u), ceil_div(M, 32u), 1)
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        return;
+    }
+    // Metal 4 direct half x uint4b GEMM for every shape the BM=64 tiled kernel would take (it handles a
+    // ragged last M tile itself, so no body/tail split is needed).
+    if (m4u_shape_ok(w.out_dim, w.in_dim) &&
+        (M > 64u || (M >= 49u && static_cast<uint64_t>(w.out_dim) * static_cast<uint64_t>(w.in_dim) >= 32ull * 1024ull * 1024ull))) {
+        const size_t sx_off = encode_m4u_group_sums(enc, x_buf, x_off, M, w.in_dim);
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4u_tiled_];
+        [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:4];
+        [enc setBytes:&p length:sizeof(p) atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)buf_m4u_sx_ offset:sx_off atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(w.out_dim / 128u, ceil_div(M, 64u), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
     // Non-64-aligned large batches (M > 64, rem in 1..48): split into concurrent BM=64 tiled body
@@ -3726,6 +3899,30 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
         QmmParams qp{M, lw.gate_proj.out_dim, lw.gate_proj.in_dim, 0u};
         const bool use_sw16 = (M <= 16u || (M >= 25u && M <= 32u));
         const bool use_sw24 = (!use_sw16 && M <= 48u);
+        if (!use_sw16 && !use_sw24 && pso_m4u_swiglu_ != nil &&
+            m4u_shape_ok(lw.gate_proj.out_dim, lw.gate_proj.in_dim) &&
+            lw.up_proj.out_dim == lw.gate_proj.out_dim && lw.up_proj.in_dim == lw.gate_proj.in_dim) {
+            // M >= 49 on Metal 4: direct half x uint4b fused Gate+Up+SwiGLU -> FP16 buf_mlp_gate_
+            const size_t sx_off = encode_m4u_group_sums(enc, buf_normed_, 0, M, lw.gate_proj.in_dim);
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4u_swiglu_];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.w.buffer offset:lw.gate_proj.w.offset atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.s.buffer offset:lw.gate_proj.s.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.b.buffer offset:lw.gate_proj.b.offset atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.w.buffer offset:lw.up_proj.w.offset atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.s.buffer offset:lw.up_proj.s.offset atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.b.buffer offset:lw.up_proj.b.offset atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:7];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+            [enc setBuffer:(id<MTLBuffer>)buf_m4u_sx_ offset:sx_off atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(lw.gate_proj.out_dim / 128u, ceil_div(M, 64u), 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+
+            encode_qmm_q4_f16x(enc, lw.down_proj, buf_mlp_gate_, 0, buf_hidden_, hid_off, M, true);
+            barrier();
+            return;
+        }
         id sw_pso = use_sw16 ? (sw_a16 ? pso_mma_qmm16_swiglu_f16_a16_ : pso_mma_qmm16_swiglu_f16_)
                   : (use_sw24 ? (sw_a16 ? pso_mma_qmm24_swiglu_f16_a16_ : pso_mma_qmm24_swiglu_f16_)
                               : (sw_a16 ? pso_qmm_q4_swiglu_f16x_a16_ : pso_qmm_q4_swiglu_f16x_));

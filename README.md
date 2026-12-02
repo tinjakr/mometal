@@ -267,6 +267,7 @@ Download any compatible 4-bit MLX checkpoint (e.g., [`mlx-community/Qwen3.8-27B-
 
 - `MOMETAL_PROFILE=1`: Emit per-stage Metal/ANE/speculative timing diagnostics to `stderr`.
 - `MOMETAL_DISABLE_METAL4=1`: Disable the Metal 4 `mpp::tensor_ops::matmul2d` M5 (`Apple10`) backend to A/B against Metal 3.0.
+- `MOMETAL_DISABLE_M4_U4=1`: Keep the Metal 4 backend but disable its direct `half x uint4b` GEMMs (`qmm_q4_g64_{tiled,swiglu}_f16x_m4_u4`, which read the Q4 payload straight from device memory) to A/B against the dequantize-to-threadgroup Metal 4 kernels.
 - `MOMETAL_DFLASH_CACHE_DIR=/path`: Additional directory to check during `--dflash auto` discovery.
 - `MI_ALLOW_LOCAL_IMAGE_PATHS=1`: Opt in to loading local filesystem image paths in multimodal API requests (disabled by default for safety; `data:` base64 URIs always work).
 

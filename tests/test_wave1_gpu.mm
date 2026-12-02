@@ -2338,6 +2338,159 @@ bool test_metal4_matmul2d_q4_parity(
               idx_matches, c.M * n_tiles, c.label);
     }
 
+    // ------------------------------------------------------------------------
+    // Direct half x uint4b kernels (qmm_q4_g64_{tiled,swiglu}_f16x_m4_u4 + m4_group_sums_f16x):
+    // ragged last M tile, residual add, K/64 = 70 (two bias staging chunks), odd byte offsets for
+    // W / S / B (as in real MLX safetensors), and the C-01 huge-scale stress case.
+    // ------------------------------------------------------------------------
+    {
+        MTLFunctionConstantValues* no_fc = [MTLFunctionConstantValues new];
+        id<MTLComputePipelineState> pso_sums = make_pso(dev, lib_m4, "m4_group_sums_f16x", no_fc);
+        id<MTLComputePipelineState> pso_u4t  = make_pso(dev, lib_m4, "qmm_q4_g64_tiled_f16x_m4_u4", no_fc);
+        id<MTLComputePipelineState> pso_u4s  = make_pso(dev, lib_m4, "qmm_q4_g64_swiglu_f16x_m4_u4", no_fc);
+        CHECK(pso_sums != nil && pso_u4t != nil && pso_u4s != nil, "Failed to build Metal 4 direct-u4 PSOs");
+
+        struct U4Case {
+            const char* label;
+            uint32_t    M, N, K;
+            uint32_t    add_residual;
+            bool        huge_scales;
+            size_t      w_off, s_off, b_off;
+            uint64_t    seed_base;
+        };
+        const U4Case u4_cases[2] = {
+            {"ragged_M_odd_offsets", 71u, 128u, 64u * 70u, 1u, false, 1u, 1u, 3u, 909100ull},
+            {"c01_sc80",             64u, 256u, 256u,      0u, true,  0u, 0u, 0u, 202601ull},
+        };
+        for (const auto& c : u4_cases) {
+            const uint32_t KG = c.K / 64u;
+            std::mt19937_64 rng(c.seed_base);
+            std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+            std::vector<uint16_t> X_h(static_cast<size_t>(c.M) * c.K);
+            std::vector<double>   X_f64(static_cast<size_t>(c.M) * c.K);
+            for (uint32_t m = 0; m < c.M; ++m) {
+                for (uint32_t k = 0; k < c.K; ++k) {
+                    const float scale_x = (c.huge_scales && k >= c.K - 64u) ? 0.0015f : (c.huge_scales ? 0.25f : 0.02f);
+                    const uint16_t xh = f32_to_f16(xdist(rng) * scale_x);
+                    X_h[static_cast<size_t>(m) * c.K + k] = xh;
+                    X_f64[static_cast<size_t>(m) * c.K + k] = static_cast<double>(f16_to_f32(xh));
+                }
+            }
+            const M4Q4HostMat W1 = make_m4_q4_mat(c.N, c.K, c.huge_scales ? 101ull : (c.seed_base + 11ull), c.huge_scales);
+            const M4Q4HostMat W2 = make_m4_q4_mat(c.N, c.K, c.huge_scales ? 202ull : (c.seed_base + 22ull), c.huge_scales);
+
+            std::vector<float> Y_init(static_cast<size_t>(c.M) * c.N, 0.0f);
+            if (c.add_residual != 0u) {
+                for (float& v : Y_init) v = 0.5f * xdist(rng);
+            }
+            std::vector<double> Y_ref(static_cast<size_t>(c.M) * c.N, 0.0);
+            std::vector<double> Swi_ref(static_cast<size_t>(c.M) * c.N, 0.0);
+            for (uint32_t m = 0; m < c.M; ++m) {
+                for (uint32_t n = 0; n < c.N; ++n) {
+                    double acc1 = 0.0, acc2 = 0.0;
+                    for (uint32_t k = 0; k < c.K; ++k) {
+                        const double xv = X_f64[static_cast<size_t>(m) * c.K + k];
+                        acc1 += xv * W1.W_f64[static_cast<size_t>(n) * c.K + k];
+                        acc2 += xv * W2.W_f64[static_cast<size_t>(n) * c.K + k];
+                    }
+                    const size_t idx = static_cast<size_t>(m) * c.N + n;
+                    Y_ref[idx] = (c.add_residual != 0u) ? (static_cast<double>(Y_init[idx]) + acc1) : acc1;
+                    Swi_ref[idx] = acc1 / (1.0 + std::exp(-acc1)) * acc2;
+                }
+            }
+
+            auto offset_buf = [&](const void* src, size_t bytes, size_t off) -> id<MTLBuffer> {
+                id<MTLBuffer> b = [dev newBufferWithLength:bytes + off + 16 options:MTLResourceStorageModeShared];
+                std::memcpy(static_cast<uint8_t*>(b.contents) + off, src, bytes);
+                return b;
+            };
+            id<MTLBuffer> bW1 = offset_buf(W1.W.data(), W1.W.size() * 4, c.w_off);
+            id<MTLBuffer> bS1 = offset_buf(W1.S.data(), W1.S.size() * 2, c.s_off);
+            id<MTLBuffer> bB1 = offset_buf(W1.B.data(), W1.B.size() * 2, c.b_off);
+            id<MTLBuffer> bW2 = offset_buf(W2.W.data(), W2.W.size() * 4, c.w_off);
+            id<MTLBuffer> bS2 = offset_buf(W2.S.data(), W2.S.size() * 2, c.s_off);
+            id<MTLBuffer> bB2 = offset_buf(W2.B.data(), W2.B.size() * 2, c.b_off);
+            id<MTLBuffer> bX  = [dev newBufferWithBytes:X_h.data() length:X_h.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSX = [dev newBufferWithLength:static_cast<size_t>(c.M) * KG * sizeof(float)
+                                                 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bY  = [dev newBufferWithLength:static_cast<size_t>(c.M) * c.N * sizeof(float)
+                                                 options:MTLResourceStorageModeShared];
+            if (c.add_residual != 0u) {
+                std::memcpy(bY.contents, Y_init.data(), Y_init.size() * sizeof(float));
+            } else {
+                std::fill_n(reinterpret_cast<float*>(bY.contents), static_cast<size_t>(c.M) * c.N,
+                            std::numeric_limits<float>::quiet_NaN());
+            }
+            id<MTLBuffer> bYs = [dev newBufferWithLength:static_cast<size_t>(c.M) * c.N * sizeof(uint16_t)
+                                                 options:MTLResourceStorageModeShared];
+            std::fill_n(reinterpret_cast<uint16_t*>(bYs.contents), static_cast<size_t>(c.M) * c.N,
+                        static_cast<uint16_t>(0x7E00u));
+
+            const QmmParams qp{c.M, c.N, c.K, c.add_residual};
+            const QmmParams qp_sw{c.M, c.N, c.K, 0u};
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_sums];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bSX offset:0 atIndex:1];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(KG, c.M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            [enc setComputePipelineState:pso_u4t];
+            [enc setBuffer:bW1 offset:c.w_off atIndex:0];
+            [enc setBuffer:bS1 offset:c.s_off atIndex:1];
+            [enc setBuffer:bB1 offset:c.b_off atIndex:2];
+            [enc setBuffer:bX offset:0 atIndex:3];
+            [enc setBuffer:bY offset:0 atIndex:4];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc setBuffer:bSX offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(c.N / 128u, ceil_div(c.M, 64u), 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:pso_u4s];
+            [enc setBuffer:bW1 offset:c.w_off atIndex:0];
+            [enc setBuffer:bS1 offset:c.s_off atIndex:1];
+            [enc setBuffer:bB1 offset:c.b_off atIndex:2];
+            [enc setBuffer:bW2 offset:c.w_off atIndex:3];
+            [enc setBuffer:bS2 offset:c.s_off atIndex:4];
+            [enc setBuffer:bB2 offset:c.b_off atIndex:5];
+            [enc setBuffer:bX offset:0 atIndex:6];
+            [enc setBuffer:bYs offset:0 atIndex:7];
+            [enc setBytes:&qp_sw length:sizeof(qp_sw) atIndex:8];
+            [enc setBuffer:bSX offset:0 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(c.N / 128u, ceil_div(c.M, 64u), 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted && !cb.error,
+                  "Metal 4 direct-u4 CB failed (%s): %s", c.label,
+                  cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown");
+
+            const float* yt = reinterpret_cast<const float*>(bY.contents);
+            const uint16_t* ys = reinterpret_cast<const uint16_t*>(bYs.contents);
+            double sq_err = 0.0, sq_ref = 0.0, sw_err = 0.0, sw_ref = 0.0;
+            for (size_t i = 0; i < static_cast<size_t>(c.M) * c.N; ++i) {
+                CHECK(std::isfinite(yt[i]), "m4 u4 tiled NaN/Inf at %zu (%s)", i, c.label);
+                const double d = static_cast<double>(yt[i]) - Y_ref[i];
+                sq_err += d * d;
+                sq_ref += Y_ref[i] * Y_ref[i];
+                const float vf = f16_to_f32(ys[i]);
+                CHECK(std::isfinite(vf), "m4 u4 swiglu NaN/Inf at %zu (%s)", i, c.label);
+                const double ds = static_cast<double>(vf) - Swi_ref[i];
+                sw_err += ds * ds;
+                sw_ref += Swi_ref[i] * Swi_ref[i];
+            }
+            const double rmse_tiled  = std::sqrt(sq_err / std::max(sq_ref, 1e-18));
+            const double rmse_swiglu = std::sqrt(sw_err / std::max(sw_ref, 1e-18));
+            std::printf("    m4_matmul direct-u4 [%s] (M=%u N=%u K=%u add=%u, W+%zu S+%zu B+%zu): "
+                        "tiled=%.3e, swiglu=%.3e, 0 NaNs\n",
+                        c.label, c.M, c.N, c.K, c.add_residual, c.w_off, c.s_off, c.b_off, rmse_tiled, rmse_swiglu);
+            CHECK(rmse_tiled < 1e-5, "m4 u4 tiled relRMSE=%.3e >= 1e-5 (%s)", rmse_tiled, c.label);
+            CHECK(rmse_swiglu < 1e-3, "m4 u4 swiglu relRMSE=%.3e >= 1e-3 (%s)", rmse_swiglu, c.label);
+        }
+    }
+
     return true;
 }
 

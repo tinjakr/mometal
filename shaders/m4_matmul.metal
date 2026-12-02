@@ -19,6 +19,11 @@ using namespace mpp::tensor_ops;
 // Identical buffer bindings, dispatch grids, TG size (128 = 4 simdgroups),
 // QmmParams / ArgmaxOut structs, FC_Q4_ALIGNED16(30) specialization constant,
 // and exact C-01 dequantization (never folds -1024.0h * sc_h in FP16).
+//
+// Plus direct half x uint4b variants (end of file) that skip the dequantized tile entirely:
+//   - qmm_q4_g64_tiled_f16x_m4_u4   (tiled GEMM;        extra SX buffer at index 6)
+//   - qmm_q4_g64_swiglu_f16x_m4_u4  (gate+up+SwiGLU;    extra SX buffer at index 9)
+//   - m4_group_sums_f16x            (SX pre-pass)
 // ============================================================================
 
 constant bool FC_Q4_ALIGNED16 [[function_constant(30)]];
@@ -457,5 +462,205 @@ kernel void qmm_q4_g64_tiled_lmhead_max_f16x_m4(
     }
     if (h_idx == 0u && gm < p.M) {
         parts[(ulong)gm * n_tg.x + n_tile] = ArgmaxOut{bi, bv};
+    }
+}
+
+// ============================================================================
+// Direct half x uint4b GEMMs (Apple10 / M5 GPU Neural Accelerators)
+//
+// The Q4 payload is consumed straight from device memory as a uint4b tensor: no dequantized threadgroup
+// tile and no barriers in the K loop. MLX affine quantization (w = q*s + b, one (s, b) per row per 64
+// columns) is applied algebraically:
+//
+//   Y[m,n] = sum_g s[n,g] * (X[m, g] . q[n, g])  +  sum_g b[n,g] * SX[m,g],     SX[m,g] = sum_{k in g} X[m,k]
+//
+//   * per group g: matmul2d(half x uint4b -> fp32) on a 64(M) x 128(N) x 64(K) tile, then one fp32 fma per
+//     output element with the scale (per-thread state: one accumulator + one 32-bit index per element;
+//     more than ~3 registers per element spills and is ~20x slower);
+//   * the bias term is a small (fp32 x bfloat) matmul per tile over K/64 columns (see M4U_ADD_BIAS).
+//
+// SX comes from the m4_group_sums_f16x pre-pass (host binds it at the last buffer index).
+// Host requirements: K % 64 == 0, N % 128 == 0. W / scales / biases may sit at any byte offset. Exact to ~5e-7 relative vs fp64 (fp32 scale/bias, integer partial sums).
+// ============================================================================
+
+// SX[m, g] = sum of X[m, 64g .. 64g+63] in fp32.  dispatchThreads(K/64, M).
+kernel void m4_group_sums_f16x(
+    const device half*  X  [[buffer(0)]],
+    device float*       SX [[buffer(1)]],
+    constant QmmParams& p  [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const uint KG = p.K >> 6;
+    if (gid.x >= KG || gid.y >= p.M) return;
+    const device half4* xp = (const device half4*)(X + (ulong)gid.y * p.K + gid.x * 64u);
+    float4 s = float4(0.0f);
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 16u; ++i) s += float4(xp[i]);
+    SX[(ulong)gid.y * KG + gid.x] = s.x + s.y + s.z + s.w;
+}
+
+constant uint M4U_BM  = 64u;
+constant uint M4U_BN  = 128u;
+constant uint M4U_NSG = 8u;     // 256 threads
+constant uint M4U_CAP = 32u;    // cooperative tensor per-thread capacity for 64x128 on 256 threads
+
+using M4U_TXd = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+using M4U_TWd = tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline>;
+using M4U_TSd = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
+using M4U_TBt = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
+
+// One Q4 matrix: acc[i] += sum_g s[n_i, g] * (X_g . q_g)[i]   (cP is scratch, overwritten every step)
+#define M4U_ACCUMULATE(OP, TX, TW, CP, ACC, SIDX, S_PTR)                                             \
+    for (uint g = 0; g < KG; ++g) {                                                                  \
+        auto tB = TW.template slice<64, M4U_BN>(int(g * 64u), int(n0));                              \
+        if (full_m) {                                                                                \
+            auto tA = TX.template slice<64, M4U_BM>(int(g * 64u), int(m0));                          \
+            OP.run(tA, tB, CP);                                                                      \
+        } else {                                                                                     \
+            auto tA = TX.slice(int(g * 64u), int(m0)); /* dynamic extents: bounds-checked M edge */  \
+            OP.run(tA, tB, CP);                                                                      \
+        }                                                                                            \
+        for (uint i = 0; i < M4U_CAP; ++i) {                                                         \
+            ACC[i] = fma(bf16_to_f32(q4_load_u16(S_PTR, (ulong)SIDX[i] + g)), CP[i], ACC[i]);        \
+        }                                                                                            \
+    }
+
+// Bias term for one Q4 matrix: ACC[i] += sum_g b[n_i, g] * SX[m_i, g].
+// The bias rows are staged into threadgroup memory 64 groups at a time with byte-safe loads (MLX
+// safetensors place scales/biases at arbitrary, often odd, byte offsets, which a device bfloat tensor
+// cannot address), multiplied by the SX tile with matmul2d, and the result is moved into the main
+// accumulators through the same 32 KB scratch (the two ops' cooperative layouts may differ).
+#define M4U_ADD_BIAS(BOP, B_PTR, CB, CP, ACC)                                                        \
+    {                                                                                                \
+        threadgroup ushort* stage = (threadgroup ushort*)sScratch;      /* [BN][64] bf16 bits */      \
+        const uint capb = CB.get_capacity();                                                         \
+        for (uint i = 0; i < capb; ++i) {                                                            \
+            if (CB.is_valid_element(uint16_t(i))) CB[i] = 0.0f;                                      \
+        }                                                                                            \
+        const uint brow = tid >> 1, bpart = (tid & 1u) * 32u;          /* 2 threads per bias row */   \
+        for (uint c0 = 0; c0 < KG; c0 += 64u) {                                                      \
+            const uint cw = min(64u, KG - c0);                                                       \
+            for (uint j = bpart; j < bpart + 32u; ++j) {                                             \
+                stage[brow * 64u + j] = (j < cw)                                                     \
+                    ? q4_load_u16(B_PTR, (ulong)(n0 + brow) * KG + c0 + j) : ushort(0);              \
+            }                                                                                        \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                         \
+            M4U_TSd sA((device float*)SX + (ulong)m0 * KG + c0,                                      \
+                       dextents<int32_t, 2>(int(cw), int(p.M - m0)), array<int32_t, 2>{1, int(KG)}); \
+            M4U_TBt sB((threadgroup bfloat*)stage,                                                   \
+                       dextents<int32_t, 2>(int(cw), int(M4U_BN)), array<int32_t, 2>{1, 64});        \
+            BOP.run(sA, sB, CB);                                                                     \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                         \
+        }                                                                                            \
+        for (uint i = 0; i < capb; ++i) {                                                            \
+            if (!CB.is_valid_element(uint16_t(i))) continue;                                         \
+            auto bi = CB.get_multidimensional_index(uint16_t(i));                                    \
+            sScratch[uint(bi[1]) * M4U_BN + uint(bi[0])] = CB[i];                                    \
+        }                                                                                            \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                             \
+        for (uint i = 0; i < M4U_CAP; ++i) {                                                         \
+            auto pi = CP.get_multidimensional_index(uint16_t(i));                                    \
+            ACC[i] += sScratch[uint(pi[1]) * M4U_BN + uint(pi[0])];                                  \
+        }                                                                                            \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                             \
+    }
+
+// Drop-in for qmm_q4_g64_tiled_f16x_m4 with SX at buffer 6.  Grid: (N/128, ceil(M/64)), 256 threads.
+kernel void qmm_q4_g64_tiled_f16x_m4_u4(
+    const device uchar*  W  [[buffer(0)]],
+    const device uchar*  S  [[buffer(1)]],
+    const device uchar*  B  [[buffer(2)]],
+    const device half*   X  [[buffer(3)]],
+    device float*        Y  [[buffer(4)]],
+    constant QmmParams&  p  [[buffer(5)]],
+    const device float*  SX [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+    const uint m0 = tgid.y * M4U_BM, n0 = tgid.x * M4U_BN;
+    if (m0 >= p.M || n0 + M4U_BN > p.N || p.K == 0u) return;
+    const uint KG = p.K >> 6;
+    const bool full_m = (m0 + M4U_BM) <= p.M;
+    threadgroup float sScratch[M4U_BM * M4U_BN];   // 32 KB: bias staging, then bias -> accumulator transfer
+
+    constexpr auto desc = matmul2d_descriptor(M4U_BM, M4U_BN, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    constexpr auto bdesc = matmul2d_descriptor(M4U_BM, M4U_BN, static_cast<int>(dynamic_extent), false, true, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<M4U_NSG>> op;
+    matmul2d<bdesc, execution_simdgroups<M4U_NSG>> bop;
+    M4U_TXd tX((device half*)X, dextents<int32_t, 2>(p.K, p.M));
+    M4U_TWd tW((device uchar*)W, dextents<int32_t, 2>(p.K, p.N));
+    auto cP = op.template get_destination_cooperative_tensor<decltype(tX.template slice<64, M4U_BM>(0, 0)),
+                                                             decltype(tW.template slice<64, M4U_BN>(0, 0)), float>();
+    auto cB = bop.template get_destination_cooperative_tensor<M4U_TSd, M4U_TBt, float>();
+    float acc[M4U_CAP];
+    uint sidx[M4U_CAP];
+    for (uint i = 0; i < M4U_CAP; ++i) {
+        acc[i] = 0.0f;
+        auto idx = cP.get_multidimensional_index(uint16_t(i));   // (n, m) in destination coordinates
+        sidx[i] = (n0 + uint(idx[0])) * KG;
+    }
+    M4U_ACCUMULATE(op, tX, tW, cP, acc, sidx, S)
+    M4U_ADD_BIAS(bop, B, cB, cP, acc)
+
+    for (uint i = 0; i < M4U_CAP; ++i) {
+        auto idx = cP.get_multidimensional_index(uint16_t(i));
+        const uint om = m0 + uint(idx[1]);
+        if (om >= p.M) continue;
+        device float* yp = Y + (ulong)om * p.N + (n0 + uint(idx[0]));
+        *yp = p.add_residual ? (*yp + acc[i]) : acc[i];
+    }
+}
+
+// Drop-in for qmm_q4_g64_swiglu_f16x_m4 (fused gate + up + SwiGLU -> FP16 Y) with SX at buffer 9.
+// Grid: (N/128, ceil(M/64)), 256 threads.
+kernel void qmm_q4_g64_swiglu_f16x_m4_u4(
+    const device uchar*  Wg [[buffer(0)]],
+    const device uchar*  Sg [[buffer(1)]],
+    const device uchar*  Bg [[buffer(2)]],
+    const device uchar*  Wu [[buffer(3)]],
+    const device uchar*  Su [[buffer(4)]],
+    const device uchar*  Bu [[buffer(5)]],
+    const device half*   X  [[buffer(6)]],
+    device half*         Y  [[buffer(7)]],
+    constant QmmParams&  p  [[buffer(8)]],
+    const device float*  SX [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+    const uint m0 = tgid.y * M4U_BM, n0 = tgid.x * M4U_BN;
+    if (m0 >= p.M || n0 + M4U_BN > p.N || p.K == 0u) return;
+    const uint KG = p.K >> 6;
+    const bool full_m = (m0 + M4U_BM) <= p.M;
+    threadgroup float sScratch[M4U_BM * M4U_BN];   // 32 KB: bias staging, then bias -> accumulator transfer
+
+    constexpr auto desc = matmul2d_descriptor(M4U_BM, M4U_BN, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    constexpr auto bdesc = matmul2d_descriptor(M4U_BM, M4U_BN, static_cast<int>(dynamic_extent), false, true, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<M4U_NSG>> op;
+    matmul2d<bdesc, execution_simdgroups<M4U_NSG>> bop;
+    M4U_TXd tX((device half*)X, dextents<int32_t, 2>(p.K, p.M));
+    M4U_TWd tWg((device uchar*)Wg, dextents<int32_t, 2>(p.K, p.N));
+    M4U_TWd tWu((device uchar*)Wu, dextents<int32_t, 2>(p.K, p.N));
+    auto cP = op.template get_destination_cooperative_tensor<decltype(tX.template slice<64, M4U_BM>(0, 0)),
+                                                             decltype(tWg.template slice<64, M4U_BN>(0, 0)), float>();
+    auto cB = bop.template get_destination_cooperative_tensor<M4U_TSd, M4U_TBt, float>();
+    float accg[M4U_CAP], accu[M4U_CAP];
+    uint sidx[M4U_CAP];
+    for (uint i = 0; i < M4U_CAP; ++i) {
+        accg[i] = 0.0f;
+        accu[i] = 0.0f;
+        auto idx = cP.get_multidimensional_index(uint16_t(i));
+        sidx[i] = (n0 + uint(idx[0])) * KG;
+    }
+    M4U_ACCUMULATE(op, tX, tWg, cP, accg, sidx, Sg)
+    M4U_ACCUMULATE(op, tX, tWu, cP, accu, sidx, Su)
+    M4U_ADD_BIAS(bop, Bg, cB, cP, accg)
+    M4U_ADD_BIAS(bop, Bu, cB, cP, accu)
+
+    for (uint i = 0; i < M4U_CAP; ++i) {
+        auto idx = cP.get_multidimensional_index(uint16_t(i));
+        const uint om = m0 + uint(idx[1]);
+        if (om >= p.M) continue;
+        Y[(ulong)om * p.N + (n0 + uint(idx[0]))] = clamp_f16(silu_f32(accg[i]) * accu[i]);
     }
 }
