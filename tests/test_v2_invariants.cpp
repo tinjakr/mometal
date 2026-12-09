@@ -747,6 +747,61 @@ void test_wave5a_state_radix_and_io() {
         check(mi::state_bank::prefix_image_spans_match(toks, 8, 99, 2u), "state_bank_accepts_two_image_spans");
     }
 
+    // 5b. state_bank hot NonVolatile retention policy & short-tail N-1 split guard.
+    {
+        const char* prev_ram = std::getenv("MOMETAL_SIMULATE_RAM_GB");
+        std::string saved_ram = prev_ram ? std::string(prev_ram) : std::string();
+
+        ::setenv("MOMETAL_SIMULATE_RAM_GB", "16", 1);
+        check(mi::state_bank::hot_nonvolatile_snapshot_budget(10ull << 30, mi::MemoryPressureLevel::NORMAL, 6u) == 0u,
+              "state_bank_hot_budget_16gb_zero");
+
+        ::setenv("MOMETAL_SIMULATE_RAM_GB", "24", 1);
+        check(mi::state_bank::hot_nonvolatile_snapshot_budget(16ull << 30, mi::MemoryPressureLevel::NORMAL, 6u) == 2u,
+              "state_bank_hot_budget_24gb_two");
+
+        ::setenv("MOMETAL_SIMULATE_RAM_GB", "48", 1);
+        check(mi::state_bank::hot_nonvolatile_snapshot_budget(36ull << 30, mi::MemoryPressureLevel::NORMAL, 6u) == 3u,
+              "state_bank_hot_budget_48gb_three");
+        check(mi::state_bank::hot_nonvolatile_snapshot_budget(36ull << 30, mi::MemoryPressureLevel::WARN, 6u) == 0u,
+              "state_bank_hot_budget_warn_demotes_all");
+        check(mi::state_bank::hot_nonvolatile_snapshot_budget(36ull << 30, mi::MemoryPressureLevel::CRITICAL, 6u) == 0u,
+              "state_bank_hot_budget_critical_demotes_all");
+
+        if (prev_ram) ::setenv("MOMETAL_SIMULATE_RAM_GB", saved_ram.c_str(), 1);
+        else ::unsetenv("MOMETAL_SIMULATE_RAM_GB");
+
+        struct FakeSlot {
+            bool valid = true;
+            int pin_priority = 1;
+            uint64_t last_used_seq = 0;
+            int position = 0;
+        };
+        std::vector<FakeSlot> ring = {
+            {true, 2, 10, 3500},   // idx 0: sys prefix (pin=2 -> hot #1)
+            {true, 1, 20, 28000},  // idx 1: old turn (colder -> demote)
+            {true, 2, 25, 32000},  // idx 2: explicit cache breakpoint (pin=2, newest -> hot #0)
+            {true, 1, 30, 40000},  // idx 3: latest N-1 (pin=1, newest -> hot #2)
+            {true, 1, 28, 38000},  // idx 4: older N-1 (colder -> demote)
+            {false, 2, 99, 50000}, // idx 5: invalid (ignored)
+        };
+        auto demote_3 = mi::state_bank::select_volatile_demotion_indices(
+            ring, 3u, [](const FakeSlot& s) { return s.valid; });
+        std::sort(demote_3.begin(), demote_3.end());
+        check(demote_3 == std::vector<size_t>({1u, 4u}), "state_bank_select_demotion_keeps_top3_hot");
+
+        auto demote_0 = mi::state_bank::select_volatile_demotion_indices(
+            ring, 0u, [](const FakeSlot& s) { return s.valid; });
+        std::sort(demote_0.begin(), demote_0.end());
+        check(demote_0 == std::vector<size_t>({0u, 1u, 2u, 3u, 4u}), "state_bank_select_demotion_zero_demotes_all");
+
+        check(mi::state_bank::should_split_n_minus_1_snapshot(177, 42825u, false), "state_bank_split_short_tail_177");
+        check(mi::state_bank::should_split_n_minus_1_snapshot(2, 32u, false), "state_bank_split_tail_2_min_prompt");
+        check(!mi::state_bank::should_split_n_minus_1_snapshot(1, 42825u, false), "state_bank_no_split_tail_1");
+        check(!mi::state_bank::should_split_n_minus_1_snapshot(10, 31u, false), "state_bank_no_split_tiny_prompt");
+        check(!mi::state_bank::should_split_n_minus_1_snapshot(177, 42825u, true), "state_bank_no_split_trailing_image");
+    }
+
     // 6. Unified ANE format preference policy across M1-M3, M4+, and unknown arch.
     {
         check(mi::default_ane_format_for_arch("h13g") == "nf4" &&

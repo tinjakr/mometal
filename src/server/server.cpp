@@ -4,6 +4,7 @@
 #include "json.hpp"
 #include "prefix_cache.hpp"
 #include "sampler.hpp"
+#include "state_bank.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -1273,7 +1274,9 @@ bool GenerationRequest::run_locked() {
                     }
                     for (size_t bp : cache_breakpoints) {
                         if (bp >= 16 && bp < prompt_ids.size() && static_cast<int>(bp) > start_idx) {
-                            cuts.push_back(PrefillCut{static_cast<int>(bp), false, 2, true});
+                            bool save_bp_disk = st.disk_cache.enabled() &&
+                                                static_cast<int>(bp) >= st.cfg.min_disk_cache_tokens;
+                            cuts.push_back(PrefillCut{static_cast<int>(bp), save_bp_disk, 2, true});
                         }
                     }
                     std::sort(cuts.begin(), cuts.end(), [](const PrefillCut& a, const PrefillCut& b) { return a.pos < b.pos; });
@@ -1439,7 +1442,7 @@ bool GenerationRequest::run_locked() {
                         const int tail_len = static_cast<int>(prompt_ids.size()) - cur_pos;
                         const bool last_tok_is_img = (img_tok >= 0 && !prompt_ids.empty() && prompt_ids.back() == img_tok);
                         const size_t rem_imgs = (img_cursor < new_images.size()) ? (new_images.size() - img_cursor) : 0;
-                        if (tail_len >= 256 && prompt_ids.size() >= 256 && !last_tok_is_img) {
+                        if (mi::state_bank::should_split_n_minus_1_snapshot(tail_len, prompt_ids.size(), last_tok_is_img)) {
                             // Split a long tail into [cur_pos, N-1) and the final token, and snapshot the state
                             // at N-1. restore_best_ram_snapshot() and disk_cache.try_restore() need a state
                             // shorter than the prompt, so a replay of the same prompt restores N-1 tokens and

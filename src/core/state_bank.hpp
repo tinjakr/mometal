@@ -52,6 +52,53 @@ inline size_t max_snapshot_slots(uint64_t recommended_max_ws, size_t slot_bytes,
     return std::clamp<size_t>(budgets.snapshot_dirty_cap_bytes / slot_bytes, 1u, hard_cap);
 }
 
+// Number of completed RAM snapshots kept NonVolatile when the host is under NORMAL memory pressure.
+// Under WARN or CRITICAL pressure (or on <=16 GiB tiers with no dirty snapshot budget), returns 0 so
+// every idle snapshot buffer is marked MTLPurgeableStateVolatile immediately for macOS reclamation.
+inline size_t hot_nonvolatile_snapshot_budget(uint64_t recommended_max_ws,
+                                              MemoryPressureLevel pressure,
+                                              size_t max_slots) noexcept {
+    if (pressure != MemoryPressureLevel::NORMAL || max_slots == 0u) return 0u;
+    const auto budgets = MemoryGovernor::compute_budgets(recommended_max_ws);
+    if (budgets.snapshot_dirty_cap_bytes == 0u) return 0u;
+    const size_t desired = (budgets.snapshot_dirty_cap_bytes >= (512ull << 20u)) ? 3u : 2u;
+    return std::min(desired, max_slots);
+}
+
+// Selects completed snapshot slot indices to demote to MTLPurgeableStateVolatile while keeping the
+// hottest `hot_keep` slots pinned NonVolatile (ranked by pin_priority desc, last_used_seq desc,
+// position desc). When `hot_keep == 0`, returns every valid slot index.
+template <typename Slot, typename IsValidFn>
+inline std::vector<size_t> select_volatile_demotion_indices(const std::vector<Slot>& ring,
+                                                            size_t hot_keep,
+                                                            IsValidFn&& is_valid) {
+    std::vector<size_t> active;
+    active.reserve(ring.size());
+    for (size_t i = 0; i < ring.size(); ++i) {
+        if (is_valid(ring[i])) active.push_back(i);
+    }
+    if (hot_keep == 0u || active.size() <= hot_keep) {
+        return (hot_keep == 0u) ? active : std::vector<size_t>{};
+    }
+    std::sort(active.begin(), active.end(), [&](size_t a, size_t b) {
+        const auto& sa = ring[a];
+        const auto& sb = ring[b];
+        if (sa.pin_priority != sb.pin_priority) return sa.pin_priority > sb.pin_priority;
+        if (sa.last_used_seq != sb.last_used_seq) return sa.last_used_seq > sb.last_used_seq;
+        return sa.position > sb.position;
+    });
+    active.erase(active.begin(), active.begin() + static_cast<std::ptrdiff_t>(hot_keep));
+    return active;
+}
+
+// Whether a prefill tail should split [cur_pos, N-1) + [N-1, N) so a safety RAM snapshot is taken
+// at N-1 (strictly shorter than N). Any tail >= 2 tokens on prompts >= 32 tokens splits so models
+// whose generation prompt ends with a mergeable delimiter token (e.g. Qwen4 `<think>\n` vs `\n\n`
+// when a follow-up diverges) still hit N-1 instead of missing N by 1 token.
+inline bool should_split_n_minus_1_snapshot(int tail_len, size_t prompt_len, bool last_tok_is_img) noexcept {
+    return tail_len >= 2 && prompt_len >= 32u && !last_tok_is_img;
+}
+
 // Selects a target slot index in a snapshot ring:
 //   1. Oldest invalidated slot first,
 //   2. Appends a fresh slot up to `max_slots`,

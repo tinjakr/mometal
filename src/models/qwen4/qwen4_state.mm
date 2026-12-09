@@ -708,7 +708,6 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
                 return 0;
             }
         }
-        mi::state_bank::mark_buffer_volatile(best.state_buf);
     }
 
     for (size_t j = 0; j < I.ples.size(); ++j)
@@ -758,7 +757,9 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
     I.rebuild_suffix_from_history();
     best.last_used_seq = ++I.ram_snap_seq;
     out_tokens = best.tokens;
-    return best.position;
+    const int restored_pos = best.position;
+    I.service_snapshot_pressure_and_volatility();
+    return restored_pos;
 }
 
 void Qwen4Model::clear_ram_snapshots() {
