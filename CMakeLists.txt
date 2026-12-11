@@ -426,6 +426,16 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_tfc_shaders COMMAND test_tfc_shaders)
 
+    # Synthetic Metal 4.0 NAX dynamic-quant parity suite (dense linear, SwiGLU, LM head, routed+shared MoE).
+    add_executable(test_m4_dynamic_nax tests/test_m4_dynamic_nax.mm)
+    target_link_libraries(test_m4_dynamic_nax PRIVATE mometal_core)
+    mometal_target_defaults(test_m4_dynamic_nax)
+    target_compile_options(test_m4_dynamic_nax PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_m4_dynamic_nax mometal_shaders)
+    endif()
+    add_test(NAME test_m4_dynamic_nax COMMAND test_m4_dynamic_nax)
+
     # Kernel tests: compile the shaders from source and compare kernels with CPU references. No model weights.
     foreach(_test IN ITEMS test_kernels_core test_kernels_parity)
         add_executable(${_test} tests/${_test}.mm)

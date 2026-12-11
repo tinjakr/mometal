@@ -790,6 +790,132 @@ id MetalContext::load_embedded_library(id dev_id, const std::string& filename) {
     return it->second->lib;
 }
 
+bool MetalContext::device_metal4_nax_active(id dev_id) {
+    id<MTLDevice> dev = (id<MTLDevice>)dev_id;
+    if (!dev) return false;
+    const char* f_m4 = std::getenv("MOMETAL_FORCE_METAL4");
+    const char* d_m4 = std::getenv("MOMETAL_DISABLE_METAL4");
+    const bool force_m4   = (f_m4 != nullptr && std::string(f_m4) == "1");
+    const bool disable_m4 = (d_m4 != nullptr && std::string(d_m4) == "1");
+    if (disable_m4) return false;
+    if (@available(macOS 26.0, *)) {
+        const bool apple9  = [dev supportsFamily:MTLGPUFamilyApple9];
+        const bool apple10 = [dev supportsFamily:static_cast<MTLGPUFamily>(1010)];
+        return (apple9 || apple10) && (apple10 || force_m4);
+    }
+    return false;
+}
+
+id MetalContext::load_embedded_metal4_library(id dev_id, const std::string& filename) {
+    id<MTLDevice> dev = (id<MTLDevice>)dev_id;
+    if (!dev) return nil;
+    if (@available(macOS 26.0, *)) {
+        const bool apple9  = [dev supportsFamily:MTLGPUFamilyApple9];
+        const bool apple10 = [dev supportsFamily:static_cast<MTLGPUFamily>(1010)];
+        if (!apple9 && !apple10) return nil;
+        try {
+            const bool strict_math = (std::getenv("MOMETAL_STRICT_MATH") != nullptr);
+            const char* ov_env = std::getenv("MOMETAL_SHADER_OVERRIDE_DIR");
+            const bool has_override = (ov_env != nullptr && ov_env[0] != '\0');
+            const EmbeddedMetallib* emb = find_embedded_metallib(filename);
+
+            if (!strict_math && !has_override && emb != nullptr) {
+                const std::string sha16 = sha256_hex16(emb->data, emb->size, "v2:emb:m40:");
+                const std::string map_key = std::to_string(static_cast<uint64_t>([dev registryID])) + "|emb4|" +
+                                            filename + "|" + sha16;
+                auto& gcache = GlobalShaderCache::instance();
+                {
+                    std::lock_guard<std::mutex> lk(gcache.mtx);
+                    auto it = gcache.by_key.find(map_key);
+                    if (it != gcache.by_key.end() && it->second && it->second->lib != nil) {
+                        return it->second->lib;
+                    }
+                }
+                id<MTLLibrary> lib = nil;
+                @autoreleasepool {
+                    dispatch_data_t ddata = dispatch_data_create(
+                        emb->data, emb->size, DISPATCH_TARGET_QUEUE_DEFAULT, ^{});
+                    if (ddata) {
+                        NSError* err = nil;
+                        lib = [dev newLibraryWithData:ddata error:&err];
+                    }
+                }
+                if (lib != nil) {
+                    auto st = attach_global_archive(dev, lib, "emb_" + filename, "m40", sha16);
+                    std::lock_guard<std::mutex> lk(gcache.mtx);
+                    auto [it, inserted] = gcache.by_key.emplace(map_key, st);
+                    if (!inserted && it->second && it->second->lib != nil) {
+                        return it->second->lib;
+                    }
+                    gcache.by_lib[(__bridge const void*)lib] = it->second;
+                    return it->second->lib;
+                }
+            }
+
+            const std::string src_path = find_embedded_shader_source(filename);
+            if (src_path.empty()) return nil;
+            const std::string expanded = read_metal_source_with_includes(src_path, nullptr);
+            const char* math_salt = strict_math ? "safe" : "relaxed_fp32fast";
+            const std::string sha16 = sha256_hex16(expanded.data(), expanded.size(),
+                                                   std::string("v2:src:m40:") + math_salt + ":");
+            const std::string map_key = std::to_string(static_cast<uint64_t>([dev registryID])) + "|src4|" +
+                                        filename + "|" + math_salt + "|" + sha16;
+            auto& gcache = GlobalShaderCache::instance();
+            {
+                std::lock_guard<std::mutex> lk(gcache.mtx);
+                auto it = gcache.by_key.find(map_key);
+                if (it != gcache.by_key.end() && it->second && it->second->lib != nil) {
+                    return it->second->lib;
+                }
+            }
+            id<MTLLibrary> lib = nil;
+            @autoreleasepool {
+                NSString* ns_src = [[NSString alloc] initWithBytes:expanded.data()
+                                                            length:expanded.size()
+                                                          encoding:NSUTF8StringEncoding];
+                if (!ns_src) return nil;
+                MTLCompileOptions* opts = [MTLCompileOptions new];
+                if (strict_math) {
+                    opts.mathMode = MTLMathModeSafe;
+                } else {
+                    opts.mathMode = MTLMathModeRelaxed;
+                    opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+                }
+#if defined(__MAC_26_0)
+                opts.languageVersion = MTLLanguageVersion4_0;
+#else
+                opts.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) | 0u);
+#endif
+                NSError* err = nil;
+                lib = [dev newLibraryWithSource:ns_src options:opts error:&err];
+                if (!lib) {
+                    std::string msg = err ? ns_to_std([err localizedDescription]) : "unknown Metal 4.0 compile error";
+                    std::fprintf(stderr, "[metal4] Failed to compile '%s' (%s); falling back to Metal 3.0\n",
+                                 filename.c_str(), msg.c_str());
+                    return nil;
+                }
+            }
+            auto st = attach_global_archive(dev, lib, "emb_" + filename, "m40", sha16);
+            std::lock_guard<std::mutex> lk(gcache.mtx);
+            auto [it, inserted] = gcache.by_key.emplace(map_key, st);
+            if (!inserted && it->second && it->second->lib != nil) {
+                return it->second->lib;
+            }
+            gcache.by_lib[(__bridge const void*)lib] = it->second;
+            return it->second->lib;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[metal4] Failed to load embedded '%s' (%s); falling back to Metal 3.0\n",
+                         filename.c_str(), e.what());
+            return nil;
+        } catch (...) {
+            std::fprintf(stderr, "[metal4] Failed to load embedded '%s'; falling back to Metal 3.0\n",
+                         filename.c_str());
+            return nil;
+        }
+    }
+    return nil;
+}
+
 id MetalContext::compile_source_cached(id dev_id, const std::string& domain_tag, const std::string& source,
                                        bool allow_metal31_on_apple9) {
     id<MTLDevice> dev = (id<MTLDevice>)dev_id;
@@ -1604,6 +1730,12 @@ bool MetalContext::load_library_metal4(const std::string& tag, const std::string
         }
     }
     return false;
+}
+
+id MetalContext::library(const std::string& tag) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = libraries_.find(tag);
+    return (it != libraries_.end()) ? it->second : nil;
 }
 
 id MetalContext::create_pipeline_from_function(const std::string& tag, const std::string& key,

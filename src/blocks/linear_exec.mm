@@ -56,8 +56,16 @@ void LinearExec::init(id dev_id,
                       const std::vector<std::pair<uint32_t, uint32_t>>& sw_shapes,
                       const LinearExecConfig& cfg,
                       MetalContext* opt_ctx) {
+    dev_ = dev_id;
+    tfc_lin_lib_ = nil;
+    m4_lib_ = nil;
+    cache_tag_ = cfg.cache_tag;
     lins_.clear();
     sws_.clear();
+    m4_dyn_tiled_.clear();
+    m4_dyn_sw_.clear();
+    m4_dyn_lmh_.clear();
+    dyn_sw_m3_.clear();
     n_psos_ = 0;
     enable_q4d_gemv1_ = cfg.enable_q4d_gemv1;
     q4d_g1_r_   = std::max(1u, cfg.q4d_g1_r);
@@ -80,10 +88,17 @@ void LinearExec::init(id dev_id,
 
     bool need_m4_lin_base = false;
     bool need_m4_lin_a16  = false;
+    std::vector<std::pair<uint32_t, bool>> need_m4_dyn_lins;
     for (const auto& ls : lin_shapes) {
-        if (ls.qscheme != 0u) continue;
-        if (ls.a16) need_m4_lin_a16 = true;
-        else        need_m4_lin_base = true;
+        if (ls.qscheme == 0u) {
+            if (ls.a16) need_m4_lin_a16 = true;
+            else        need_m4_lin_base = true;
+        } else {
+            const std::pair<uint32_t, bool> key{ls.qscheme, ls.a16};
+            if (std::find(need_m4_dyn_lins.begin(), need_m4_dyn_lins.end(), key) == need_m4_dyn_lins.end()) {
+                need_m4_dyn_lins.push_back(key);
+            }
+        }
     }
     const bool need_m4_sw = !sw_shapes.empty();
 
@@ -93,6 +108,7 @@ void LinearExec::init(id dev_id,
         if (lib == nil) {
             throw std::runtime_error("LinearExec: embedded tfc_linear_m30.metallib unavailable");
         }
+        tfc_lin_lib_ = lib;
         id<MTLLibrary> q4d_lib = nil;
         if (cfg.enable_q4d_gemv1) {
             q4d_lib = (id<MTLLibrary>)MetalContext::load_embedded_library(dev, "tfc_q4dec_m30.metallib");
@@ -193,21 +209,72 @@ void LinearExec::init(id dev_id,
             ++n_psos_;
         }
 
-        if (cfg.enable_metal4_nax && opt_ctx != nullptr && probe_metal4_nax(*opt_ctx)) {
-            MetalContext& ctx = *opt_ctx;
-            auto pso_m4_a16 = [&](const std::string& fn, bool is_swiglu = false) -> id {
+        bool m4_ready = false;
+        if (cfg.enable_metal4_nax) {
+            if (opt_ctx != nullptr) {
+                if (probe_metal4_nax(*opt_ctx)) {
+                    m4_lib_ = opt_ctx->library("m4_matmul");
+                    m4_ready = (m4_lib_ != nil);
+                }
+            } else if (MetalContext::device_metal4_nax_active(dev)) {
+                m4_lib_ = MetalContext::load_embedded_metal4_library(dev, "m4_matmul_m40.metallib");
+                m4_ready = (m4_lib_ != nil);
+            }
+        }
+        if (m4_ready) {
+            auto make_m4_pso = [&](const std::string& fn,
+                                   const std::vector<std::pair<uint32_t, uint32_t>>& u32s,
+                                   const std::vector<std::pair<uint32_t, bool>>& bs,
+                                   bool is_swiglu = false) -> id {
                 PipelineHints h = is_swiglu ? PipelineHints::immutable_buffers(0x3Fu, true)
                                             : PipelineHints::q4_weights(true);
-                return ctx.pipeline_u32_constants("m4_matmul", fn, fn + "_a16", {}, {{30u, true}}, h);
+                if (opt_ctx != nullptr) {
+                    if (u32s.empty() && bs.empty()) return opt_ctx->pipeline("m4_matmul", fn);
+                    return opt_ctx->pipeline_u32_constants("m4_matmul", fn, "", u32s, bs, h);
+                }
+                return MetalContext::pipeline_fc_cached(dev, cfg.cache_tag, m4_lib_, fn, u32s, bs, h);
+            };
+            auto pso_m4_a16 = [&](const std::string& fn, bool is_swiglu = false) -> id {
+                return make_m4_pso(fn, {}, {{30u, true}}, is_swiglu);
             };
             try {
-                id m4_t_base   = need_m4_lin_base       ? ctx.pipeline("m4_matmul", "qmm_q4_g64_tiled_f16x_m4") : nil;
+                id m4_t_base   = need_m4_lin_base       ? make_m4_pso("qmm_q4_g64_tiled_f16x_m4", {}, {}) : nil;
                 id m4_t_a16    = need_m4_lin_a16        ? pso_m4_a16("qmm_q4_g64_tiled_f16x_m4") : nil;
-                id m4_sw_base  = need_m4_sw             ? ctx.pipeline("m4_matmul", "qmm_q4_g64_swiglu_f16x_m4") : nil;
+                id m4_sw_base  = need_m4_sw             ? make_m4_pso("qmm_q4_g64_swiglu_f16x_m4", {}, {}, true) : nil;
                 id m4_sw_a16   = need_m4_sw             ? pso_m4_a16("qmm_q4_g64_swiglu_f16x_m4", true) : nil;
-                id m4_lmh_base = cfg.want_m4_lmhead_base ? ctx.pipeline("m4_matmul", "qmm_q4_g64_tiled_lmhead_max_f16x_m4") : nil;
-                id m4_lmh_a16  = cfg.want_m4_lmhead_a16  ? pso_m4_a16("qmm_q4_g64_tiled_lmhead_max_f16x_m4") : nil;
-                const bool ok =
+                id m4_lmh_base = nil;
+                id m4_lmh_a16  = nil;
+                std::unordered_map<uint64_t, id> dyn_lmh_tmp;
+                if (cfg.want_m4_lmhead_base) {
+                    if (cfg.m4_lmhead_qscheme == 0u) {
+                        m4_lmh_base = make_m4_pso("qmm_q4_g64_tiled_lmhead_max_f16x_m4", {}, {});
+                    } else {
+                        id p = make_m4_pso("qmm_dyn_tiled_lmhead_max_f16x_m4",
+                                           {{mi::fc::FC_QUANT_SCHEME, cfg.m4_lmhead_qscheme}}, {{30u, false}});
+                        dyn_lmh_tmp[(uint64_t(cfg.m4_lmhead_qscheme) << 1u) | 0ull] = p;
+                        m4_lmh_base = p;
+                    }
+                }
+                if (cfg.want_m4_lmhead_a16) {
+                    if (cfg.m4_lmhead_qscheme == 0u) {
+                        m4_lmh_a16 = pso_m4_a16("qmm_q4_g64_tiled_lmhead_max_f16x_m4");
+                    } else {
+                        id p = make_m4_pso("qmm_dyn_tiled_lmhead_max_f16x_m4",
+                                           {{mi::fc::FC_QUANT_SCHEME, cfg.m4_lmhead_qscheme}}, {{30u, true}});
+                        dyn_lmh_tmp[(uint64_t(cfg.m4_lmhead_qscheme) << 1u) | 1ull] = p;
+                        m4_lmh_a16 = p;
+                    }
+                }
+                std::unordered_map<uint64_t, id> dyn_tiled_tmp;
+                bool dyn_ok = true;
+                for (const auto& [qs, a16] : need_m4_dyn_lins) {
+                    id p = make_m4_pso("qmm_dyn_tiled_f16x_m4",
+                                       {{mi::fc::FC_QUANT_SCHEME, qs}}, {{30u, a16}});
+                    if (p == nil) { dyn_ok = false; break; }
+                    dyn_tiled_tmp[(uint64_t(qs) << 1u) | (a16 ? 1ull : 0ull)] = p;
+                    ++n_psos_;
+                }
+                const bool ok = dyn_ok &&
                     (!need_m4_lin_base        || m4_t_base   != nil) &&
                     (!need_m4_lin_a16         || m4_t_a16    != nil) &&
                     (!need_m4_sw              || (m4_sw_base != nil && m4_sw_a16 != nil)) &&
@@ -218,15 +285,22 @@ void LinearExec::init(id dev_id,
                     pso_m4_tiled_a16_ = m4_t_a16;
                     pso_m4_sw_        = m4_sw_base;
                     pso_m4_sw_a16_    = m4_sw_a16;
-                    pso_m4_lmh_       = m4_lmh_base;
-                    pso_m4_lmh_a16_   = m4_lmh_a16;
+                    if (cfg.m4_lmhead_qscheme == 0u) {
+                        pso_m4_lmh_     = m4_lmh_base;
+                        pso_m4_lmh_a16_ = m4_lmh_a16;
+                    }
+                    m4_dyn_tiled_ = std::move(dyn_tiled_tmp);
+                    m4_dyn_lmh_   = std::move(dyn_lmh_tmp);
                     metal4_nax_active_ = true;
                 } else {
+                    m4_lib_ = nil;
                     std::fprintf(stderr, "[metal4] Failed to resolve m4_matmul PSO(s); falling back to Metal 3.0\n");
                 }
             } catch (const std::exception& e) {
+                m4_lib_ = nil;
                 std::fprintf(stderr, "[metal4] m4_matmul PSO init failed (%s); falling back to Metal 3.0\n", e.what());
             } catch (...) {
+                m4_lib_ = nil;
                 std::fprintf(stderr, "[metal4] m4_matmul PSO init failed; falling back to Metal 3.0\n");
             }
         }
@@ -282,6 +356,92 @@ id LinearExec::pso_swiglu(uint32_t N, uint32_t K, int role) const {
         throw std::runtime_error("LinearExec: missing SwiGLU PSO " + mi::swiglu_label(role, N, K));
     }
     return s->pso[role];
+}
+
+id LinearExec::pso_swiglu_dyn_m3(uint32_t N, uint32_t K, int role, uint32_t sw_qs) const {
+    const uint64_t key = (uint64_t(N) << 44u) ^ (uint64_t(K) << 24u) ^ (uint64_t(role & 0xFF) << 16u) ^ uint64_t(sw_qs);
+    if (auto it = dyn_sw_m3_.find(key); it != dyn_sw_m3_.end()) return it->second;
+    if (tfc_lin_lib_ == nil || dev_ == nil) {
+        throw std::runtime_error("LinearExec: tfc_linear library unavailable for dynamic SwiGLU");
+    }
+    const mi::TfcLinearArgs a = mi::swiglu_tfc_args(role, N, K, sw_qs);
+    id p = MetalContext::pipeline_fc_cached(dev_, cache_tag_, tfc_lin_lib_, a.fn, a.u32, a.b,
+                                            PipelineHints::immutable_buffers(0x3Fu, true));
+    dyn_sw_m3_.emplace(key, p);
+    return p;
+}
+
+id LinearExec::pso_m4_tiled(bool a16, uint32_t qscheme) const {
+    if (!metal4_nax_active_) return nil;
+    if (qscheme == 0u) {
+        id fast = a16 ? pso_m4_tiled_a16_ : pso_m4_tiled_;
+        if (fast != nil) return fast;
+    }
+    const uint64_t key = (uint64_t(qscheme) << 1u) | (a16 ? 1ull : 0ull);
+    if (auto it = m4_dyn_tiled_.find(key); it != m4_dyn_tiled_.end()) return it->second;
+    if (m4_lib_ == nil || dev_ == nil) return nil;
+    try {
+        id p = (qscheme == 0u)
+            ? MetalContext::pipeline_fc_cached(dev_, cache_tag_, m4_lib_, "qmm_q4_g64_tiled_f16x_m4",
+                                               {}, a16 ? std::vector<std::pair<uint32_t, bool>>{{30u, true}} : std::vector<std::pair<uint32_t, bool>>{},
+                                               PipelineHints::q4_weights(true))
+            : MetalContext::pipeline_fc_cached(dev_, cache_tag_, m4_lib_, "qmm_dyn_tiled_f16x_m4",
+                                               {{mi::fc::FC_QUANT_SCHEME, qscheme}}, {{30u, a16}},
+                                               PipelineHints::q4_weights(true));
+        if (p != nil) m4_dyn_tiled_.emplace(key, p);
+        return p;
+    } catch (...) {
+        return nil;
+    }
+}
+
+id LinearExec::pso_m4_swiglu(bool a16, uint32_t qs_g, uint32_t qs_u) const {
+    if (!metal4_nax_active_) return nil;
+    const uint32_t packed = mi::qscheme::qscheme_pack(qs_g, qs_u);
+    if (packed == 0u) {
+        id fast = a16 ? pso_m4_sw_a16_ : pso_m4_sw_;
+        if (fast != nil) return fast;
+    }
+    const uint64_t key = (uint64_t(packed) << 1u) | (a16 ? 1ull : 0ull);
+    if (auto it = m4_dyn_sw_.find(key); it != m4_dyn_sw_.end()) return it->second;
+    if (m4_lib_ == nil || dev_ == nil) return nil;
+    try {
+        id p = (packed == 0u)
+            ? MetalContext::pipeline_fc_cached(dev_, cache_tag_, m4_lib_, "qmm_q4_g64_swiglu_f16x_m4",
+                                               {}, a16 ? std::vector<std::pair<uint32_t, bool>>{{30u, true}} : std::vector<std::pair<uint32_t, bool>>{},
+                                               PipelineHints::immutable_buffers(0x3Fu, true))
+            : MetalContext::pipeline_fc_cached(dev_, cache_tag_, m4_lib_, "qmm_dyn_swiglu_f16x_m4",
+                                               {{mi::fc::FC_QUANT_SCHEME, packed}}, {{30u, a16}},
+                                               PipelineHints::immutable_buffers(0x3Fu, true));
+        if (p != nil) m4_dyn_sw_.emplace(key, p);
+        return p;
+    } catch (...) {
+        return nil;
+    }
+}
+
+id LinearExec::pso_m4_lmhead(bool a16, uint32_t qscheme) const {
+    if (!metal4_nax_active_) return nil;
+    if (qscheme == 0u) {
+        id fast = a16 ? pso_m4_lmh_a16_ : pso_m4_lmh_;
+        if (fast != nil) return fast;
+    }
+    const uint64_t key = (uint64_t(qscheme) << 1u) | (a16 ? 1ull : 0ull);
+    if (auto it = m4_dyn_lmh_.find(key); it != m4_dyn_lmh_.end()) return it->second;
+    if (m4_lib_ == nil || dev_ == nil) return nil;
+    try {
+        id p = (qscheme == 0u)
+            ? MetalContext::pipeline_fc_cached(dev_, cache_tag_, m4_lib_, "qmm_q4_g64_tiled_lmhead_max_f16x_m4",
+                                               {}, a16 ? std::vector<std::pair<uint32_t, bool>>{{30u, true}} : std::vector<std::pair<uint32_t, bool>>{},
+                                               PipelineHints::q4_weights(true))
+            : MetalContext::pipeline_fc_cached(dev_, cache_tag_, m4_lib_, "qmm_dyn_tiled_lmhead_max_f16x_m4",
+                                               {{mi::fc::FC_QUANT_SCHEME, qscheme}}, {{30u, a16}},
+                                               PipelineHints::q4_weights(true));
+        if (p != nil) m4_dyn_lmh_.emplace(key, p);
+        return p;
+    } catch (...) {
+        return nil;
+    }
 }
 
 void LinearExec::encode_partials(id enc_id, const Q4MatRef& w,
@@ -394,22 +554,40 @@ void LinearExec::encode_linear(id enc_id, const Q4MatRef& w,
                 [enc setBytes:&pb length:sizeof(pb) atIndex:3];
                 [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             };
-            if (M > 64u && (M & 63u) != 0u && (M & 63u) <= 48u && ts->t288_tiled != nil) {
+            if (M > 64u && (M & 63u) != 0u && (M & 63u) <= 48u && (ts->t288_tiled != nil || (metal4_nax_active_ && w.w.buffer != nil))) {
                 const uint32_t main_m = M & ~63u;
                 const QmmParamsHost pm{main_m, N, K, add_res ? 1u : 0u};
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)ts->t288_tiled];
-                bind_buffers(enc, {w.tile, {x_buf, x_off}, {y_buf, y_off}});
-                [enc setBytes:&pm length:sizeof(pm) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(N / 64u, main_m / 64u, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                id m4 = (metal4_nax_active_ && w.w.buffer != nil) ? pso_m4_tiled(w.raw_aligned16(), 0u) : nil;
+                if (m4 != nil) {
+                    [enc setComputePipelineState:(id<MTLComputePipelineState>)m4];
+                    bind_buffers(enc, {w.w, w.s, w.b, {x_buf, x_off}, {y_buf, y_off}});
+                    [enc setBytes:&pm length:sizeof(pm) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, 64u), main_m / 64u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:(id<MTLComputePipelineState>)ts->t288_tiled];
+                    bind_buffers(enc, {w.tile, {x_buf, x_off}, {y_buf, y_off}});
+                    [enc setBytes:&pm length:sizeof(pm) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 64u, main_m / 64u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
                 tblock(M - main_m,
                        x_off + static_cast<size_t>(main_m) * K * sizeof(uint16_t),
                        y_off + static_cast<size_t>(main_m) * N * sizeof(float));
                 return;
             }
             const bool large_w = (static_cast<uint64_t>(N) * static_cast<uint64_t>(K) >= 32ull * 1024ull * 1024ull);
-            if (M <= 48u || (M <= 64u && !large_w) || ts->t288_tiled == nil) {
+            id m4 = (metal4_nax_active_ && w.w.buffer != nil && M > 48u) ? pso_m4_tiled(w.raw_aligned16(), 0u) : nil;
+            if (M <= 48u || (M <= 64u && !large_w && m4 == nil) || (ts->t288_tiled == nil && m4 == nil)) {
                 tblock(M, x_off, y_off);
+                return;
+            }
+            if (m4 != nil) {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)m4];
+                bind_buffers(enc, {w.w, w.s, w.b, {x_buf, x_off}, {y_buf, y_off}});
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, 64u), ceil_div(M, 64u), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
             [enc setComputePipelineState:(id<MTLComputePipelineState>)ts->t288_tiled];
@@ -469,8 +647,8 @@ void LinearExec::encode_linear(id enc_id, const Q4MatRef& w,
         return;
     }
 
-    const bool a16 = w.aligned16();
-    id m4 = (w.qscheme == 0u && metal4_nax_active_) ? (a16 ? pso_m4_tiled_a16_ : pso_m4_tiled_) : nil;
+    const bool a16 = w.raw_aligned16();
+    id m4 = metal4_nax_active_ ? pso_m4_tiled(a16, w.qscheme) : nil;
     id tiled = (m4 != nil) ? m4 : pso_linear(w, mi::LINT_ST + st);
 
     auto block = [&](uint32_t m, size_t xo, size_t yo) {
@@ -508,7 +686,7 @@ void LinearExec::encode_linear(id enc_id, const Q4MatRef& w,
     }
 
     const bool large_w = (static_cast<uint64_t>(N) * static_cast<uint64_t>(K) >= 32ull * 1024ull * 1024ull);
-    if (M <= 48u || (M <= 64u && !large_w)) {
+    if (M <= 48u || (M <= 64u && !large_w && m4 == nil)) {
         block(M, x_off, y_off);
         return;
     }
@@ -531,7 +709,9 @@ void LinearExec::encode_swiglu(id enc_id, const Q4MatRef& g, const Q4MatRef& u,
                                  " K=" + std::to_string(g.in_dim));
     }
     const uint32_t N = g.out_dim;
-    if (g.has_tile576() && set->t576_nb1 != nil) {
+    const uint32_t sw_qs = mi::qscheme::qscheme_pack(g.qscheme, u.qscheme);
+    const bool use_m4_over_t576 = (M > 48u && metal4_nax_active_ && g.w.buffer != nil && u.w.buffer != nil);
+    if (sw_qs == 0u && g.has_tile576() && set->t576_nb1 != nil && !use_m4_over_t576) {
         const QmmParamsHost qp{M, N, g.in_dim, 0u};
         if (M == 1u && set->t576_gemv1 != nil) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)set->t576_gemv1];
@@ -561,7 +741,7 @@ void LinearExec::encode_swiglu(id enc_id, const Q4MatRef& g, const Q4MatRef& u,
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         return;
     }
-    const bool a16 = Q4MatRef::pair_aligned16(g, u);
+    const bool a16 = g.raw_aligned16() && u.raw_aligned16();
     int role;
     MTLSize grid, tg;
     if (M == 1u) {
@@ -593,10 +773,12 @@ void LinearExec::encode_swiglu(id enc_id, const Q4MatRef& g, const Q4MatRef& u,
         grid = MTLSizeMake(ceil_div(N, 32u), ceil_div(M, 64u), 1);
         tg   = MTLSizeMake(128, 1, 1);
     }
-    id pso = set->pso[role];
+    id pso = nil;
     if ((role == mi::SWT_A16 || role == mi::SWT_U) && metal4_nax_active_) {
-        id m4 = a16 ? pso_m4_sw_a16_ : pso_m4_sw_;
-        if (m4 != nil) pso = m4;
+        pso = pso_m4_swiglu(a16, g.qscheme, u.qscheme);
+    }
+    if (pso == nil) {
+        pso = (sw_qs == 0u) ? set->pso[role] : pso_swiglu_dyn_m3(N, g.in_dim, role, sw_qs);
     }
     const QmmParamsHost qp{M, N, g.in_dim, 0u};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];

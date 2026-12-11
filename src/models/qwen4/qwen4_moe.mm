@@ -22,6 +22,7 @@
 #include "qwen4_parts.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -90,9 +91,15 @@ constexpr uint32_t kSharedEarlyRows = 512;  // M at or above this: the shared ex
 struct Core {
     id<MTLDevice> dev = nil;
     id<MTLLibrary> moe_lib = nil;
+    id<MTLLibrary> m4_lib = nil;
+    bool metal4_nax_active = false;
     Dims d;
     MoeShape shape;
     id<MTLComputePipelineState> pso[MOE_COUNT] = {};
+    id<MTLComputePipelineState> pso_m4_gut[2] = {};    // [0]=unaligned, [1]=a16 (Q4_G64)
+    id<MTLComputePipelineState> pso_m4_dnt[2] = {};
+    id<MTLComputePipelineState> pso_m4_gut64[2] = {};
+    id<MTLComputePipelineState> pso_m4_dnt64[2] = {};
     id<MTLComputePipelineState> f_router1 = nil, f_topk = nil, f_gu = nil, f_dn = nil;   // M=1..8 decode path
     id<MTLComputePipelineState> f_gu1 = nil, f_dn1 = nil;                  // M=1 tuned decode pipelines
     // M = 2..8 multi-row router + shared-expert gate/up, specialized for MR in {2, 3, 4, 8}.
@@ -103,6 +110,7 @@ struct Core {
     std::string topk_fn, dn1_fn, dnv_fn;
     uint32_t dec_np1 = 1u, dec_np = 1u;
     std::unordered_map<uint64_t, id<MTLComputePipelineState>> dyn_pso;
+    std::unordered_map<uint64_t, id<MTLComputePipelineState>> dyn_m4_pso;
     // Its gate/up and down kernels: output rows per simdgroup and simdgroups per threadgroup.
     uint32_t gu_r = 1, gu_nsg = 8, dn_r = 4, dn_nsg = 2;
     uint32_t gu1_r = 1, gu1_nsg = 4, dn1_r = 2, dn1_nsg = 2;
@@ -223,6 +231,50 @@ struct Core {
                 id<MTLComputePipelineState> p = mk_tfc("tfc_q4d_moe_router_nb", false, false, 0x3F39u, false);
                 if (p.maxTotalThreadsPerThreadgroup >= 256u) f_router_nb = p;
             }
+
+            // Metal 4.0 NAX routed/shared MoE prefill kernels (Apple10/M5 or MOMETAL_FORCE_METAL4=1).
+            m4_lib = nil;
+            metal4_nax_active = false;
+            dyn_m4_pso.clear();
+            for (int a = 0; a < 2; ++a) {
+                pso_m4_gut[a] = nil;
+                pso_m4_dnt[a] = nil;
+                pso_m4_gut64[a] = nil;
+                pso_m4_dnt64[a] = nil;
+            }
+            if (mi::MetalContext::device_metal4_nax_active(dev)) {
+                id<MTLLibrary> lib4 = (id<MTLLibrary>)mi::MetalContext::load_embedded_metal4_library(dev, "m4_matmul_m40.metallib");
+                if (lib4 != nil) {
+                    try {
+                        m4_lib = lib4;
+                        bool ok = true;
+                        for (int a = 0; a < 2; ++a) {
+                            const bool al = (a == 1);
+                            pso_m4_gut[a]   = compile_m4("m4_moe_gut32", al, 0x0FFFu, 0u);
+                            pso_m4_dnt[a]   = compile_m4("m4_moe_dnt32", al, 0x003Fu, 0u);
+                            pso_m4_gut64[a] = compile_m4("m4_moe_gut64", al, 0x0FFFu, 0u);
+                            pso_m4_dnt64[a] = compile_m4("m4_moe_dnt64", al, 0x003Fu, 0u);
+                            ok = ok &&
+                                 pso_m4_gut[a]   != nil && pso_m4_gut[a].maxTotalThreadsPerThreadgroup   >= 128u &&
+                                 pso_m4_dnt[a]   != nil && pso_m4_dnt[a].maxTotalThreadsPerThreadgroup   >= 128u &&
+                                 pso_m4_gut64[a] != nil && pso_m4_gut64[a].maxTotalThreadsPerThreadgroup >= 128u &&
+                                 pso_m4_dnt64[a] != nil && pso_m4_dnt64[a].maxTotalThreadsPerThreadgroup >= 128u;
+                        }
+                        if (ok) {
+                            metal4_nax_active = true;
+                        } else {
+                            m4_lib = nil;
+                            std::fprintf(stderr, "[metal4] Failed to resolve m4_moe PSO(s); falling back to Metal 3.0\n");
+                        }
+                    } catch (const std::exception& e) {
+                        m4_lib = nil;
+                        std::fprintf(stderr, "[metal4] m4_moe PSO init failed (%s); falling back to Metal 3.0\n", e.what());
+                    } catch (...) {
+                        m4_lib = nil;
+                        std::fprintf(stderr, "[metal4] m4_moe PSO init failed; falling back to Metal 3.0\n");
+                    }
+                }
+            }
         }
         const size_t R = d.max_rows, K = d.K, slots_n = R * (K + 1);
         max_items = std::max(moe_max_items(shape, d.max_rows, MOE_BM), moe_max_items(shape, d.max_rows, MOE_BMV));
@@ -278,7 +330,58 @@ struct Core {
             mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
     }
 
+    id<MTLComputePipelineState> compile_m4(const std::string& fn_name, bool a16_v,
+                                           uint32_t imm_mask, uint32_t qscheme) const {
+        std::vector<std::pair<uint32_t, uint32_t>> u32c = {
+            {mi::fc::FC_DIM_D, shape.D},
+            {mi::fc::FC_NUM_EXPERTS, shape.E},
+            {mi::fc::FC_TOP_K, shape.K},
+            {mi::fc::FC_DIM_INTER, shape.I},
+        };
+        if (qscheme != 0u) u32c.emplace_back(mi::fc::FC_QUANT_SCHEME, qscheme);
+        std::vector<std::pair<uint32_t, bool>> boolc = {
+            {mi::fc::FC_ALIGNED16, a16_v},
+        };
+        return (id<MTLComputePipelineState>)mi::MetalContext::pipeline_fc_cached(
+            dev, "m4_moe", m4_lib, fn_name, u32c, boolc,
+            mi::PipelineHints::immutable_buffers(imm_mask, /*tg_mult32=*/true));
+    }
+
     id<MTLComputePipelineState> get_prefill_pso(int a16_role, bool aligned, uint32_t qscheme) {
+        if (metal4_nax_active &&
+            (a16_role == MOE_GUT_A16 || a16_role == MOE_DNT_A16 ||
+             a16_role == MOE_GUT64_A16 || a16_role == MOE_DNT64_A16)) {
+            if (qscheme == 0u) {
+                const int ai = aligned ? 1 : 0;
+                if (a16_role == MOE_GUT_A16)   return pso_m4_gut[ai];
+                if (a16_role == MOE_DNT_A16)   return pso_m4_dnt[ai];
+                if (a16_role == MOE_GUT64_A16) return pso_m4_gut64[ai];
+                return pso_m4_dnt64[ai];
+            }
+            const uint64_t key = (uint64_t(a16_role) << 33) | (uint64_t(aligned ? 1u : 0u) << 32) | uint64_t(qscheme);
+            if (auto it = dyn_m4_pso.find(key); it != dyn_m4_pso.end()) return it->second;
+            std::string fn;
+            uint32_t imm = 0u;
+            switch (a16_role) {
+                case MOE_GUT_A16:   fn = "m4_moe_gut32"; imm = 0x0FFFu; break;
+                case MOE_DNT_A16:   fn = "m4_moe_dnt32"; imm = 0x003Fu; break;
+                case MOE_GUT64_A16: fn = "m4_moe_gut64"; imm = 0x0FFFu; break;
+                case MOE_DNT64_A16: fn = "m4_moe_dnt64"; imm = 0x003Fu; break;
+                default: break;
+            }
+            if (!fn.empty() && m4_lib != nil) {
+                try {
+                    id<MTLComputePipelineState> p = compile_m4(fn, aligned, imm, qscheme);
+                    if (p != nil && p.maxTotalThreadsPerThreadgroup >= 128u) {
+                        dyn_m4_pso.emplace(key, p);
+                        return p;
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[metal4] dynamic %s (qs=0x%x) failed (%s); falling back to Metal 3.0\n",
+                                 fn.c_str(), qscheme, e.what());
+                } catch (...) {}
+            }
+        }
         if (qscheme == 0u) return pso[aligned ? a16_role : a16_role + 1];
         const uint64_t key = (uint64_t(a16_role) << 33) | (uint64_t(aligned ? 1u : 0u) << 32) | uint64_t(qscheme);
         if (auto it = dyn_pso.find(key); it != dyn_pso.end()) return it->second;
@@ -663,5 +766,7 @@ void Moe::encode_reduce(id<MTLComputeCommandEncoder> enc, id y, uint32_t M) {
 bool Moe::encode_inject(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, id h, id inject, uint32_t M) {
     return impl_->core.encode_inject(enc, w, x, y, h, inject, M);
 }
+
+bool Moe::metal4_nax_active() const noexcept { return impl_->core.metal4_nax_active; }
 
 }  // namespace q4m

@@ -226,6 +226,7 @@ public:
     // encode() for M <= 8 followed by HyperConn::encode_inject(h, y, inject), in three dispatches (the inject is the
     // epilogue of the last one; y is written too). Returns false and records nothing when M > 8.
     bool encode_inject(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, id h, id inject, uint32_t M);
+    bool metal4_nax_active() const noexcept;
 
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed

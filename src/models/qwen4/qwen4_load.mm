@@ -688,6 +688,9 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     th_moe.join();
     for (const std::exception_ptr& e : {ex_main, ex_hc, ex_moe})
         if (e) std::rethrow_exception(e);
+    if (I.moe.metal4_nax_active()) {
+        std::fprintf(stderr, "[qwen4] moe: Metal4-NAX prefill active (routed+shared)\n");
+    }
     for (int j = 0; j < n_gdn; ++j) I.gdn.push_back(I.br.new_gdn_state());
     for (int j = 0; j < n_attn; ++j) I.kv.push_back(I.br.new_kv_cache());
 

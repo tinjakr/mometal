@@ -5,10 +5,12 @@
 #include "../core/linear_roles.hpp"
 #include "../core/metal_ctx.hpp"
 #include "../core/safetensors.hpp"
+#include "core/mometal_quant_scheme.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,12 +29,17 @@ struct Q4MatRef {
     bool has_tile288() const noexcept { return qscheme == 0u && tile.buffer != nil && (out_dim & 31u) == 0u && (in_dim & 63u) == 0u; }
     bool has_tile576() const noexcept { return qscheme == 0u && tile.buffer != nil && (out_dim & 31u) == 0u && (in_dim & 63u) == 0u; }
 
-    bool aligned16() const noexcept {
-        if (tile.buffer != nil) return true;
+    bool raw_aligned16() const noexcept {
         return (w.offset & 15u) == 0u &&
                (s.offset & 1u)  == 0u &&
                (b.offset & 1u)  == 0u &&
-               (in_dim & 31u)   == 0u;
+               (in_dim & 31u)   == 0u &&
+               (mi::qscheme::qscheme_row_bytes(in_dim, qscheme) & 15u) == 0u;
+    }
+
+    bool aligned16() const noexcept {
+        if (tile.buffer != nil) return true;
+        return raw_aligned16();
     }
 
     static bool pair_aligned16(const Q4MatRef& a, const Q4MatRef& b) noexcept {
@@ -48,6 +55,7 @@ struct LinearExecConfig {
     bool enable_tile_q4 = false;         // Tile288 / Tile576 lane-interleaved Q4 kernels
     bool want_m4_lmhead_base = false;
     bool want_m4_lmhead_a16 = false;
+    uint32_t m4_lmhead_qscheme = 0u;     // 0 == Q4_G64; non-zero uses qmm_dyn_tiled_lmhead_max_f16x_m4
     uint32_t q4d_g1_r = 1u;
     uint32_t q4d_g1_nsg = 4u;
     uint32_t imm_mask = 0u;
@@ -100,9 +108,9 @@ public:
     id pso_linear_g1(const Q4MatRef& w) const;
     id pso_swiglu(uint32_t N, uint32_t K, int role) const;
 
-    id pso_m4_tiled(bool a16) const noexcept { return a16 ? pso_m4_tiled_a16_ : pso_m4_tiled_; }
-    id pso_m4_swiglu(bool a16) const noexcept { return a16 ? pso_m4_sw_a16_ : pso_m4_sw_; }
-    id pso_m4_lmhead(bool a16) const noexcept { return a16 ? pso_m4_lmh_a16_ : pso_m4_lmh_; }
+    id pso_m4_tiled(bool a16, uint32_t qscheme = 0u) const;
+    id pso_m4_swiglu(bool a16, uint32_t qs_g = 0u, uint32_t qs_u = 0u) const;
+    id pso_m4_lmhead(bool a16, uint32_t qscheme = 0u) const;
 
     bool metal4_nax_active() const noexcept { return metal4_nax_active_; }
     size_t linear_shape_count() const noexcept { return lins_.size(); }
@@ -140,6 +148,12 @@ private:
     const LinSet* find_lin(uint32_t n, uint32_t k, bool a16, uint32_t qscheme = 0u) const noexcept;
     const LinSet* find_lin_tile(uint32_t n, uint32_t k) const noexcept;
     const SwSet*  find_sw(uint32_t n, uint32_t k) const noexcept;
+    id pso_swiglu_dyn_m3(uint32_t N, uint32_t K, int role, uint32_t sw_qs) const;
+
+    id dev_ = nil;
+    id tfc_lin_lib_ = nil;
+    id m4_lib_ = nil;
+    std::string cache_tag_ = "tfc_lin";
 
     std::vector<LinSet> lins_;
     std::vector<SwSet>  sws_;
@@ -156,6 +170,11 @@ private:
     id pso_m4_sw_a16_    = nil;
     id pso_m4_lmh_       = nil;
     id pso_m4_lmh_a16_   = nil;
+
+    mutable std::unordered_map<uint64_t, id> m4_dyn_tiled_;
+    mutable std::unordered_map<uint64_t, id> m4_dyn_sw_;
+    mutable std::unordered_map<uint64_t, id> m4_dyn_lmh_;
+    mutable std::unordered_map<uint64_t, id> dyn_sw_m3_;
 };
 
 } // namespace mi::blocks
