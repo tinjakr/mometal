@@ -589,6 +589,7 @@ void Qwen4Model::Impl::encode_mtp_sync(id<MTLComputeCommandEncoder> enc, const i
 // (the main model's, the pending row) or hlast (the previous draft step's output streams); its streams to hlast, then
 // the draft head (mtp.argmax). Returns GPU ms.
 double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend, bool wait) {
+  @autoreleasepool {
     Mtp& T = mtp;
     const uint32_t row = dims.HC * dims.D;
     embed.gather_f32(&token, 1, static_cast<float*>([(id<MTLBuffer>)T.e contents]));
@@ -610,15 +611,18 @@ double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend, 
     mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
     MetalContext::check_command_buffer(cb, "qwen4 MTP draft");
     return q4m::cb_gpu_ms(cb);
+  }
 }
 
 double Qwen4Model::Impl::wait_mtp_step() {
+  @autoreleasepool {
     id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)mtp.chain_cb;
     mtp.chain_cb = nil;
     if (cb == nil) return 0.0;
     mi::CompletionSync::wait(cb, /*low_latency_spin=*/true);
     MetalContext::check_command_buffer(cb, "qwen4 MTP draft");
     return q4m::cb_gpu_ms(cb);
+  }
 }
 
 // After a sampled verify call at pos (before its advance): the MTP layer again on verify rows [h_row0, h_row0 + rows)
@@ -626,6 +630,7 @@ double Qwen4Model::Impl::wait_mtp_step() {
 // pos + h_row0..; it rewrites their MTP KV rows. The last row's streams to hpend and its MTP streams to hlast, then the
 // draft head (mtp.argmax). Before the verify's commit is recorded. Returns GPU ms.
 double Qwen4Model::Impl::run_mtp_rows(uint32_t h_row0, uint32_t rows, const int* next_tokens) {
+  @autoreleasepool {
     Mtp& T = mtp;
     const uint32_t row = dims.HC * dims.D;
     embed.gather_f32(next_tokens, static_cast<int>(rows), static_cast<float*>([(id<MTLBuffer>)T.e contents]));
@@ -645,6 +650,7 @@ double Qwen4Model::Impl::run_mtp_rows(uint32_t h_row0, uint32_t rows, const int*
     [cb waitUntilCompleted];
     MetalContext::check_command_buffer(cb, "qwen4 MTP rows");
     return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+  }
 }
 
 // After the last command buffer of a call: the next round's first draft (a verify's guess is its row n's argmax: the
@@ -681,6 +687,7 @@ void Qwen4Model::forward_mtp_sampled(int anchor_token, Sampler& sampler, std::ve
 }
 
 void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats) {
+  @autoreleasepool {
     Impl& I = *impl_;
     Impl::Df& D = I.df;
     const DFlashConfig& c = D.engine->config();
@@ -997,9 +1004,11 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
         stats->mtp_accepted += n;
         if (used_pld) stats->pld_hits += 1;
     }
+  }
 }
 
 void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats) {
+  @autoreleasepool {
     Impl& I = *impl_;
     Impl::Mtp& T = I.mtp;
     const int V = I.info.vocab_size;
@@ -1269,6 +1278,7 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
         stats->mtp_accepted += n;
         if (used_pld) stats->pld_hits += 1;
     }
+  }
 }
 
 
