@@ -94,7 +94,7 @@ inline void barrier(id<MTLComputeCommandEncoder> enc) {
 }
 
 inline mi::blocks::Q4MatRef as_q4_ref(const Q4W& w) noexcept {
-    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, w.tile};
+    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, w.tile, w.scheme_code()};
 }
 
 inline bool aligned16(const Q4W& w) {
@@ -173,6 +173,7 @@ struct Qwen4Model::Impl {
     std::vector<id> res_allocs;           // non-slab buffers registered in ctx.residency_set()
     std::vector<id> resident_slab_bufs;   // paged KV/bkeys slab buffers registered in ctx.residency_set()
     ModelInfo info;
+    QuantConfigMap qcfg;
     q4m::Dims dims;
     q4m::BranchDims bd;
     int ctx_limit = 2048;

@@ -23,7 +23,7 @@ test: release
 	ctest --test-dir $(BUILD_DIR) --output-on-failure
 
 test-cpu: release
-	ctest --test-dir $(BUILD_DIR) -R '^(test_host_core|test_host_speculation|test_kgen|python_syntax)$$' --output-on-failure
+	ctest --test-dir $(BUILD_DIR) -R '^(test_host_core|test_host_speculation|test_v2_invariants|test_dynamic_quant_cpu|python_syntax)$$' --output-on-failure
 
 install: release
 	cmake --install $(BUILD_DIR) --prefix $(PREFIX)

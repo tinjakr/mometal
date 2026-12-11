@@ -5,6 +5,7 @@
 #include <metal_simdgroup_matrix>
 #include "../mometal_fc.h"
 #include "../core/mometal_load.h"
+#include "../core/mometal_quant.h"
 
 using namespace metal;
 
@@ -12,6 +13,11 @@ constant uint FC_LIN_N   [[function_constant(FC_DIM_N)]];
 constant uint FC_LIN_K   [[function_constant(FC_DIM_K)]];
 constant uint FC_LIN_SK  [[function_constant(FC_SPLIT_K)]];
 constant bool FC_LIN_A16 [[function_constant(FC_ALIGNED16)]];
+constant uint FC_LIN_QS_RAW [[function_constant(FC_QUANT_SCHEME)]];
+constant bool HAS_FC_LIN_QS = is_function_constant_defined(FC_LIN_QS_RAW);
+constant uint FC_LIN_QS     = HAS_FC_LIN_QS ? FC_LIN_QS_RAW : 0u;
+constant uint FC_LIN_QS0    = qscheme_lane(FC_LIN_QS, 0u);
+constant uint FC_LIN_QS1    = qscheme_lane(FC_LIN_QS, 1u);
 
 struct TfcLinArgmaxOut   { uint idx; float val; };
 struct TfcLinQmmParams   { uint M; uint N; uint K; uint add_residual; };
@@ -45,14 +51,26 @@ inline void tfc_lin_gemv1_accum(
         xv[j] = v;
         xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
     }
-    #pragma clang loop unroll(full)
-    for (uint rr = 0u; rr < 2u; ++rr) {
-        const uint o = o0 + rr;
-        const ulong w_row = ulong(o) * KW;
-        const uint4 uq = tfc_ld_u32x4(W0, w_row + wi, false);
-        const float sc = tfc_bf16f(tfc_ld_u16(S0, ulong(o) * KG + g));
-        const float bi = tfc_bf16f(tfc_ld_u16(B0, ulong(o) * KG + g));
-        acc0[rr] = fma(sc, tfc_dot32_q4_f16_ptr(uq, xv), fma(bi, xs, acc0[rr]));
+    if (qscheme_is_q4_g64(FC_LIN_QS0)) {
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < 2u; ++rr) {
+            const uint o = o0 + rr;
+            const ulong w_row = ulong(o) * KW;
+            const uint4 uq = tfc_ld_u32x4(W0, w_row + wi, false);
+            const float sc = tfc_bf16f(tfc_ld_u16(S0, ulong(o) * KG + g));
+            const float bi = tfc_bf16f(tfc_ld_u16(B0, ulong(o) * KG + g));
+            acc0[rr] = fma(sc, tfc_dot32_q4_f16_ptr(uq, xv), fma(bi, xs, acc0[rr]));
+        }
+    } else {
+        const ulong rb = qscheme_row_bytes(FC_LIN_K, FC_LIN_QS0);
+        const ulong sb_row = ulong(qscheme_groups(FC_LIN_K, FC_LIN_QS0)) * 2ul;
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < 2u; ++rr) {
+            const uint o = o0 + rr;
+            acc0[rr] += tfc_dot32_scheme_h4(
+                W0 + ulong(o) * rb, S0 + ulong(o) * sb_row, B0 + ulong(o) * sb_row,
+                k0, FC_LIN_QS0, false, xv, xs);
+        }
     }
 }
 
@@ -171,18 +189,31 @@ kernel void tfc_sw_gemv1(
         #pragma clang loop unroll(full)
         for (uint rr = 0u; rr < 2u; ++rr) {
             const uint o = o0 + rr;
-            const ulong w_row = ulong(o) * KW;
-            {
+            if (qscheme_is_q4_g64(FC_LIN_QS0)) {
+                const ulong w_row = ulong(o) * KW;
                 const uint4 uq = tfc_ld_u32x4(W0, w_row + wi, false);
                 const float sc = tfc_bf16f(tfc_ld_u16(S0, ulong(o) * KG + g));
                 const float bi = tfc_bf16f(tfc_ld_u16(B0, ulong(o) * KG + g));
                 acc0[rr] = fma(sc, tfc_dot32_q4_f16_ptr(uq, xv), fma(bi, xs, acc0[rr]));
+            } else {
+                const ulong rb0 = qscheme_row_bytes(K, FC_LIN_QS0);
+                const ulong sb0 = ulong(qscheme_groups(K, FC_LIN_QS0)) * 2ul;
+                acc0[rr] += tfc_dot32_scheme_h4(
+                    W0 + ulong(o) * rb0, S0 + ulong(o) * sb0, B0 + ulong(o) * sb0,
+                    k0, FC_LIN_QS0, false, xv, xs);
             }
-            {
+            if (qscheme_is_q4_g64(FC_LIN_QS1)) {
+                const ulong w_row = ulong(o) * KW;
                 const uint4 uq = tfc_ld_u32x4(W1, w_row + wi, false);
                 const float sc = tfc_bf16f(tfc_ld_u16(S1, ulong(o) * KG + g));
                 const float bi = tfc_bf16f(tfc_ld_u16(B1, ulong(o) * KG + g));
                 acc1[rr] = fma(sc, tfc_dot32_q4_f16_ptr(uq, xv), fma(bi, xs, acc1[rr]));
+            } else {
+                const ulong rb1 = qscheme_row_bytes(K, FC_LIN_QS1);
+                const ulong sb1 = ulong(qscheme_groups(K, FC_LIN_QS1)) * 2ul;
+                acc1[rr] += tfc_dot32_scheme_h4(
+                    W1 + ulong(o) * rb1, S1 + ulong(o) * sb1, B1 + ulong(o) * sb1,
+                    k0, FC_LIN_QS1, false, xv, xs);
             }
         }
     }
@@ -202,6 +233,56 @@ inline void tfc_lin_gemv_mr_step(
     thread float (&acc0)[4][MR]
 ) {
     const uint k0 = wi << 3u, g = wi >> 3u;
+    if (!qscheme_is_q4_g64(FC_LIN_QS0)) {
+        const ulong rb = qscheme_row_bytes(K, FC_LIN_QS0);
+        const ulong sb_row = ulong(qscheme_groups(K, FC_LIN_QS0)) * 2ul;
+        float xs[MR];
+        float d0[4][MR];
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MR; ++m) {
+            xs[m] = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < 4u; ++rr) d0[rr][m] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint h16 = 0u; h16 < 2u; ++h16) {
+            const uint kk = k0 + h16 * 16u;
+            half4 q0[4], q1[4], q2[4], q3[4];
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < 4u; ++rr) {
+                tfc_unpack16_codes_h4(W0 + ulong(o0 + rr) * rb, kk, FC_LIN_QS0, false, q0[rr], q1[rr], q2[rr], q3[rr]);
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MR; ++m) {
+                const device half4* xp = (const device half4*)(X + ulong(m) * K + kk);
+                const float4 fx0 = float4(xp[0]), fx1 = float4(xp[1]), fx2 = float4(xp[2]), fx3 = float4(xp[3]);
+                const float4 s4 = (fx0 + fx1) + (fx2 + fx3);
+                xs[m] += (s4.x + s4.y) + (s4.z + s4.w);
+                #pragma clang loop unroll(full)
+                for (uint rr = 0u; rr < 4u; ++rr) {
+                    const float4 p0 = fma(float4(q0[rr]), fx0, float4(q1[rr]) * fx1);
+                    const float4 p1 = fma(float4(q2[rr]), fx2, float4(q3[rr]) * fx3);
+                    const float4 p = p0 + p1;
+                    d0[rr][m] += (p.x + p.y) + (p.z + p.w);
+                }
+            }
+        }
+        const uint gi = qscheme_group_idx(k0, FC_LIN_QS0);
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < 4u; ++rr) {
+            if (qscheme_is_unquant(FC_LIN_QS0)) {
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MR; ++m) acc0[rr][m] += d0[rr][m];
+            } else {
+                const uint o = o0 + rr;
+                const float sc = tfc_bf16f(tfc_ld_u16_b(S0 + ulong(o) * sb_row + ulong(gi) * 2ul));
+                const float bi = tfc_bf16f(tfc_ld_u16_b(B0 + ulong(o) * sb_row + ulong(gi) * 2ul));
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MR; ++m) acc0[rr][m] = fma(sc, d0[rr][m], fma(bi, xs[m], acc0[rr][m]));
+            }
+        }
+        return;
+    }
     uint4 uq0[4]; float sc0[4], bi0[4];
     #pragma clang loop unroll(full)
     for (uint rr = 0u; rr < 4u; ++rr) {
@@ -343,6 +424,52 @@ kernel void tfc_sw_gemv_mr_impl(
     for (uint m = 0u; m < MR; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
         const uint k0 = wi << 3u, g = wi >> 3u;
+        if (!qscheme_is_q4_g64(FC_LIN_QS0) || !qscheme_is_q4_g64(FC_LIN_QS1)) {
+            const ulong rb0 = qscheme_row_bytes(K, FC_LIN_QS0), sb0 = ulong(qscheme_groups(K, FC_LIN_QS0)) * 2ul;
+            const ulong rb1 = qscheme_row_bytes(K, FC_LIN_QS1), sb1 = ulong(qscheme_groups(K, FC_LIN_QS1)) * 2ul;
+            float xs[MR], d0[MR], d1[MR];
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MR; ++m) { xs[m] = 0.0f; d0[m] = 0.0f; d1[m] = 0.0f; }
+            #pragma clang loop unroll(full)
+            for (uint h16 = 0u; h16 < 2u; ++h16) {
+                const uint kk = k0 + h16 * 16u;
+                half4 a0, a1, a2, a3, b0, b1, b2, b3;
+                tfc_unpack16_codes_h4(W0 + ulong(o) * rb0, kk, FC_LIN_QS0, false, a0, a1, a2, a3);
+                tfc_unpack16_codes_h4(W1 + ulong(o) * rb1, kk, FC_LIN_QS1, false, b0, b1, b2, b3);
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MR; ++m) {
+                    const device half4* xp = (const device half4*)(X + ulong(m) * K + kk);
+                    const float4 fx0 = float4(xp[0]), fx1 = float4(xp[1]), fx2 = float4(xp[2]), fx3 = float4(xp[3]);
+                    const float4 s4 = (fx0 + fx1) + (fx2 + fx3);
+                    xs[m] += (s4.x + s4.y) + (s4.z + s4.w);
+                    const float4 p0 = fma(float4(a0), fx0, float4(a1) * fx1) + fma(float4(a2), fx2, float4(a3) * fx3);
+                    const float4 p1 = fma(float4(b0), fx0, float4(b1) * fx1) + fma(float4(b2), fx2, float4(b3) * fx3);
+                    d0[m] += (p0.x + p0.y) + (p0.z + p0.w);
+                    d1[m] += (p1.x + p1.y) + (p1.z + p1.w);
+                }
+            }
+            if (qscheme_is_unquant(FC_LIN_QS0)) {
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MR; ++m) acc0[m] += d0[m];
+            } else {
+                const uint gi0 = qscheme_group_idx(k0, FC_LIN_QS0);
+                const float sc0 = tfc_bf16f(tfc_ld_u16_b(S0 + ulong(o) * sb0 + ulong(gi0) * 2ul));
+                const float bi0 = tfc_bf16f(tfc_ld_u16_b(B0 + ulong(o) * sb0 + ulong(gi0) * 2ul));
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MR; ++m) acc0[m] = fma(sc0, d0[m], fma(bi0, xs[m], acc0[m]));
+            }
+            if (qscheme_is_unquant(FC_LIN_QS1)) {
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MR; ++m) acc1[m] += d1[m];
+            } else {
+                const uint gi1 = qscheme_group_idx(k0, FC_LIN_QS1);
+                const float sc1 = tfc_bf16f(tfc_ld_u16_b(S1 + ulong(o) * sb1 + ulong(gi1) * 2ul));
+                const float bi1 = tfc_bf16f(tfc_ld_u16_b(B1 + ulong(o) * sb1 + ulong(gi1) * 2ul));
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < MR; ++m) acc1[m] = fma(sc1, d1[m], fma(bi1, xs[m], acc1[m]));
+            }
+            continue;
+        }
         const uint4 uq0 = tfc_ld_u32x4(W0, ulong(o) * KW + wi, false);
         const float sc0 = tfc_bf16f(tfc_ld_u16(S0, ulong(o) * KG + g));
         const float bi0 = tfc_bf16f(tfc_ld_u16(B0, ulong(o) * KG + g));
@@ -412,6 +539,69 @@ kernel void tfc_sw_gemv4(
         for (uint m = 0u; m < 4u; ++m) { acc0[rr][m] = 0.0f; acc1[rr][m] = 0.0f; }
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
         const uint k0 = wi << 3u, g = wi >> 3u;
+        if (!qscheme_is_q4_g64(FC_LIN_QS0) || !qscheme_is_q4_g64(FC_LIN_QS1)) {
+            const ulong rb0 = qscheme_row_bytes(K, FC_LIN_QS0), sb0 = ulong(qscheme_groups(K, FC_LIN_QS0)) * 2ul;
+            const ulong rb1 = qscheme_row_bytes(K, FC_LIN_QS1), sb1 = ulong(qscheme_groups(K, FC_LIN_QS1)) * 2ul;
+            float xs[4], d0[2][4], d1[2][4];
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < 4u; ++m) {
+                xs[m] = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint rr = 0u; rr < 2u; ++rr) { d0[rr][m] = 0.0f; d1[rr][m] = 0.0f; }
+            }
+            #pragma clang loop unroll(full)
+            for (uint h16 = 0u; h16 < 2u; ++h16) {
+                const uint kk = k0 + h16 * 16u;
+                half4 a0[2], a1[2], a2[2], a3[2], b0[2], b1[2], b2[2], b3[2];
+                #pragma clang loop unroll(full)
+                for (uint rr = 0u; rr < 2u; ++rr) {
+                    const uint o = o0 + rr;
+                    tfc_unpack16_codes_h4(W0 + ulong(o) * rb0, kk, FC_LIN_QS0, false, a0[rr], a1[rr], a2[rr], a3[rr]);
+                    tfc_unpack16_codes_h4(W1 + ulong(o) * rb1, kk, FC_LIN_QS1, false, b0[rr], b1[rr], b2[rr], b3[rr]);
+                }
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < 4u; ++m) {
+                    if (m < p.M) {
+                        const device half4* xp = (const device half4*)(X + ulong(m) * K + kk);
+                        const float4 fx0 = float4(xp[0]), fx1 = float4(xp[1]), fx2 = float4(xp[2]), fx3 = float4(xp[3]);
+                        const float4 s4 = (fx0 + fx1) + (fx2 + fx3);
+                        xs[m] += (s4.x + s4.y) + (s4.z + s4.w);
+                        #pragma clang loop unroll(full)
+                        for (uint rr = 0u; rr < 2u; ++rr) {
+                            const float4 p0 = fma(float4(a0[rr]), fx0, float4(a1[rr]) * fx1) + fma(float4(a2[rr]), fx2, float4(a3[rr]) * fx3);
+                            const float4 p1 = fma(float4(b0[rr]), fx0, float4(b1[rr]) * fx1) + fma(float4(b2[rr]), fx2, float4(b3[rr]) * fx3);
+                            d0[rr][m] += (p0.x + p0.y) + (p0.z + p0.w);
+                            d1[rr][m] += (p1.x + p1.y) + (p1.z + p1.w);
+                        }
+                    }
+                }
+            }
+            const uint gi0 = qscheme_group_idx(k0, FC_LIN_QS0);
+            const uint gi1 = qscheme_group_idx(k0, FC_LIN_QS1);
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < 2u; ++rr) {
+                const uint o = o0 + rr;
+                if (qscheme_is_unquant(FC_LIN_QS0)) {
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < 4u; ++m) acc0[rr][m] += d0[rr][m];
+                } else {
+                    const float sc0 = tfc_bf16f(tfc_ld_u16_b(S0 + ulong(o) * sb0 + ulong(gi0) * 2ul));
+                    const float bi0 = tfc_bf16f(tfc_ld_u16_b(B0 + ulong(o) * sb0 + ulong(gi0) * 2ul));
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < 4u; ++m) acc0[rr][m] = fma(sc0, d0[rr][m], fma(bi0, xs[m], acc0[rr][m]));
+                }
+                if (qscheme_is_unquant(FC_LIN_QS1)) {
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < 4u; ++m) acc1[rr][m] += d1[rr][m];
+                } else {
+                    const float sc1 = tfc_bf16f(tfc_ld_u16_b(S1 + ulong(o) * sb1 + ulong(gi1) * 2ul));
+                    const float bi1 = tfc_bf16f(tfc_ld_u16_b(B1 + ulong(o) * sb1 + ulong(gi1) * 2ul));
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < 4u; ++m) acc1[rr][m] = fma(sc1, d1[rr][m], fma(bi1, xs[m], acc1[rr][m]));
+                }
+            }
+            continue;
+        }
         uint4 uq0[2], uq1[2];
         float sc0[2], bi0[2], sc1[2], bi1[2];
         #pragma clang loop unroll(full)
@@ -517,12 +707,14 @@ kernel void tfc_lin_nb_impl(
 
     for (uint g = sg; g < G; g += KS) {
         uint2 wq0[TN]; float sc0[TN], bi0[TN];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < TN; ++t) {
-            const uint n = n0 + 8u * t + fm;
-            wq0[t] = tfc_ld_u32x2(W0, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
-            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * G + g));
-            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * G + g));
+        if (qscheme_is_q4_g64(FC_LIN_QS0)) {
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < TN; ++t) {
+                const uint n = n0 + 8u * t + fm;
+                wq0[t] = tfc_ld_u32x2(W0, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
+                sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * G + g));
+                bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * G + g));
+            }
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         simdgroup_half8x8 Bm[NB][8];
@@ -550,29 +742,41 @@ kernel void tfc_lin_nb_impl(
             Bm[c][6].thread_elements()[0] = a1.z; Bm[c][6].thread_elements()[1] = c1.z;
             Bm[c][7].thread_elements()[0] = a1.w; Bm[c][7].thread_elements()[1] = c1.w;
         }
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < TN; ++t) {
-            const uint2 wq = wq0[t];
-            const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
-            simdgroup_float8x8 C[NB];
+        if (qscheme_is_q4_g64(FC_LIN_QS0)) {
             #pragma clang loop unroll(full)
-            for (uint c = 0u; c < NB; ++c) C[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 2u; ++i) {
-                const uint wv = (i == 0u) ? wq.x : wq.y;
+            for (uint t = 0u; t < TN; ++t) {
+                const uint2 wq = wq0[t];
+                const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
+                simdgroup_float8x8 C[NB];
                 #pragma clang loop unroll(full)
-                for (uint tt = 0u; tt < 4u; ++tt) {
-                    simdgroup_half8x8 A;
-                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
-                    A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                for (uint c = 0u; c < NB; ++c) C[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 2u; ++i) {
+                    const uint wv = (i == 0u) ? wq.x : wq.y;
                     #pragma clang loop unroll(full)
-                    for (uint c = 0u; c < NB; ++c) simdgroup_multiply_accumulate(C[c], A, Bm[c][4u * i + tt], C[c]);
+                    for (uint tt = 0u; tt < 4u; ++tt) {
+                        simdgroup_half8x8 A;
+                        const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                        A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                        #pragma clang loop unroll(full)
+                        for (uint c = 0u; c < NB; ++c) simdgroup_multiply_accumulate(C[c], A, Bm[c][4u * i + tt], C[c]);
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < NB; ++c) {
+                    acc0[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc0[t][c][0]));
+                    acc0[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc0[t][c][1]));
                 }
             }
+        } else {
+            const ulong rb = qscheme_row_bytes(K, FC_LIN_QS0);
+            const ulong sb_row = ulong(qscheme_groups(K, FC_LIN_QS0)) * 2ul;
             #pragma clang loop unroll(full)
-            for (uint c = 0u; c < NB; ++c) {
-                acc0[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc0[t][c][0]));
-                acc0[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc0[t][c][1]));
+            for (uint t = 0u; t < TN; ++t) {
+                const uint n = n0 + 8u * t + fm;
+                tfc_mma64_scheme_nb<NB>(
+                    W0 + ulong(n) * rb, S0 + ulong(n) * sb_row, B0 + ulong(n) * sb_row,
+                    g, b, FC_LIN_QS0, FC_LIN_A16, Bm, xs, acc0[t]);
             }
         }
     }
@@ -642,12 +846,14 @@ kernel void tfc_lin_nb1_part(
 
     for (uint g = tgid.z * KS + sg; g < G; g += SK * KS) {
         uint2 wq0[TN]; float sc0[TN], bi0[TN];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < TN; ++t) {
-            const uint n = n0 + 8u * t + fm;
-            wq0[t] = tfc_ld_u32x2(W0, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
-            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * G + g));
-            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * G + g));
+        if (qscheme_is_q4_g64(FC_LIN_QS0)) {
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < TN; ++t) {
+                const uint n = n0 + 8u * t + fm;
+                wq0[t] = tfc_ld_u32x2(W0, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
+                sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * G + g));
+                bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * G + g));
+            }
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         const half4 a0 = mok0 ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
@@ -672,24 +878,36 @@ kernel void tfc_lin_nb1_part(
         Bm[6].thread_elements()[0] = a1.z; Bm[6].thread_elements()[1] = c1.z;
         Bm[7].thread_elements()[0] = a1.w; Bm[7].thread_elements()[1] = c1.w;
 
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < TN; ++t) {
-            const uint2 wq = wq0[t];
-            const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
-            simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        if (qscheme_is_q4_g64(FC_LIN_QS0)) {
             #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 2u; ++i) {
-                const uint wv = (i == 0u) ? wq.x : wq.y;
+            for (uint t = 0u; t < TN; ++t) {
+                const uint2 wq = wq0[t];
+                const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
+                simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 #pragma clang loop unroll(full)
-                for (uint tt = 0u; tt < 4u; ++tt) {
-                    simdgroup_half8x8 A;
-                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
-                    A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
-                    simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
+                for (uint i = 0u; i < 2u; ++i) {
+                    const uint wv = (i == 0u) ? wq.x : wq.y;
+                    #pragma clang loop unroll(full)
+                    for (uint tt = 0u; tt < 4u; ++tt) {
+                        simdgroup_half8x8 A;
+                        const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                        A.thread_elements()[0] = hv.x; A.thread_elements()[1] = hv.y;
+                        simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
+                    }
                 }
+                acc0[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, acc0[t][0]));
+                acc0[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, acc0[t][1]));
             }
-            acc0[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, acc0[t][0]));
-            acc0[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, acc0[t][1]));
+        } else {
+            const ulong rb = qscheme_row_bytes(K, FC_LIN_QS0);
+            const ulong sb_row = ulong(qscheme_groups(K, FC_LIN_QS0)) * 2ul;
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < TN; ++t) {
+                const uint n = n0 + 8u * t + fm;
+                tfc_mma64_scheme_m8(
+                    W0 + ulong(n) * rb, S0 + ulong(n) * sb_row, B0 + ulong(n) * sb_row,
+                    g, b, FC_LIN_QS0, FC_LIN_A16, Bm, s0, s1, acc0[t][0], acc0[t][1]);
+            }
         }
     }
 
@@ -753,15 +971,23 @@ kernel void tfc_sw_nb_impl(
     for (uint g = sg; g < G; g += KS) {
         uint2 wq0[TN], wq1[TN];
         float sc0[TN], bi0[TN], sc1[TN], bi1[TN];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < TN; ++t) {
-            const uint n = n0 + 8u * t + fm;
-            wq0[t] = tfc_ld_u32x2(W0, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
-            sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * G + g));
-            bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * G + g));
-            wq1[t] = tfc_ld_u32x2(W1, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
-            sc1[t] = tfc_bf16f(tfc_ld_u16(S1, ulong(n) * G + g));
-            bi1[t] = tfc_bf16f(tfc_ld_u16(B1, ulong(n) * G + g));
+        if (qscheme_is_q4_g64(FC_LIN_QS0)) {
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < TN; ++t) {
+                const uint n = n0 + 8u * t + fm;
+                wq0[t] = tfc_ld_u32x2(W0, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
+                sc0[t] = tfc_bf16f(tfc_ld_u16(S0, ulong(n) * G + g));
+                bi0[t] = tfc_bf16f(tfc_ld_u16(B0, ulong(n) * G + g));
+            }
+        }
+        if (qscheme_is_q4_g64(FC_LIN_QS1)) {
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < TN; ++t) {
+                const uint n = n0 + 8u * t + fm;
+                wq1[t] = tfc_ld_u32x2(W1, ulong(n) * KW + 8u * g + 2u * b, FC_LIN_A16);
+                sc1[t] = tfc_bf16f(tfc_ld_u16(S1, ulong(n) * G + g));
+                bi1[t] = tfc_bf16f(tfc_ld_u16(B1, ulong(n) * G + g));
+            }
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         simdgroup_half8x8 Bm[NB][8];
@@ -791,7 +1017,7 @@ kernel void tfc_sw_nb_impl(
         }
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < TN; ++t) {
-            {
+            if (qscheme_is_q4_g64(FC_LIN_QS0)) {
                 const uint2 wq = wq0[t];
                 const float sc = sc0[t], bi = bi0[t] - 1024.0f * sc;
                 simdgroup_float8x8 C[NB];
@@ -814,8 +1040,14 @@ kernel void tfc_sw_nb_impl(
                     acc0[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc0[t][c][0]));
                     acc0[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc0[t][c][1]));
                 }
+            } else {
+                const uint n = n0 + 8u * t + fm;
+                const ulong rb0 = qscheme_row_bytes(K, FC_LIN_QS0), sb0 = ulong(qscheme_groups(K, FC_LIN_QS0)) * 2ul;
+                tfc_mma64_scheme_nb<NB>(
+                    W0 + ulong(n) * rb0, S0 + ulong(n) * sb0, B0 + ulong(n) * sb0,
+                    g, b, FC_LIN_QS0, FC_LIN_A16, Bm, xs, acc0[t]);
             }
-            {
+            if (qscheme_is_q4_g64(FC_LIN_QS1)) {
                 const uint2 wq = wq1[t];
                 const float sc = sc1[t], bi = bi1[t] - 1024.0f * sc;
                 simdgroup_float8x8 C[NB];
@@ -838,6 +1070,12 @@ kernel void tfc_sw_nb_impl(
                     acc1[t][c][0] = fma(sc, C[c].thread_elements()[0], fma(bi, xs[c][0], acc1[t][c][0]));
                     acc1[t][c][1] = fma(sc, C[c].thread_elements()[1], fma(bi, xs[c][1], acc1[t][c][1]));
                 }
+            } else {
+                const uint n = n0 + 8u * t + fm;
+                const ulong rb1 = qscheme_row_bytes(K, FC_LIN_QS1), sb1 = ulong(qscheme_groups(K, FC_LIN_QS1)) * 2ul;
+                tfc_mma64_scheme_nb<NB>(
+                    W1 + ulong(n) * rb1, S1 + ulong(n) * sb1, B1 + ulong(n) * sb1,
+                    g, b, FC_LIN_QS1, FC_LIN_A16, Bm, xs, acc1[t]);
             }
         }
     }
@@ -935,6 +1173,63 @@ kernel void tfc_lin_tiled_impl(
     const ulong w_row = ulong(gn_ld) * KW, s_row = ulong(gn_ld) * KG;
     const device half* x_base = X + ulong(gm_ok ? gm_ld : 0u) * K;
 
+    if (!qscheme_is_q4_g64(FC_LIN_QS0)) {
+        const ulong rb = qscheme_row_bytes(K, FC_LIN_QS0);
+        const ulong sb_row = ulong(qscheme_groups(K, FC_LIN_QS0)) * 2ul;
+        const device uchar* rw = W + ulong(gn_ld) * rb;
+        const device uchar* rs = S + ulong(gn_ld) * sb_row;
+        const device uchar* rbi = B + ulong(gn_ld) * sb_row;
+        {
+            threadgroup half4* sa_dst = (threadgroup half4*)(&sA[0][ar][ac]);
+            if (gm_ok) {
+                const device half4* xp = (const device half4*)(x_base + ac);
+                sa_dst[0] = xp[0]; sa_dst[1] = xp[1]; sa_dst[2] = xp[2]; sa_dst[3] = xp[3];
+            } else {
+                sa_dst[0] = half4(0.0h); sa_dst[1] = half4(0.0h); sa_dst[2] = half4(0.0h); sa_dst[3] = half4(0.0h);
+            }
+            tfc_dequant16_to_tg(rw, rs, rbi, bc, FC_LIN_QS0, FC_LIN_A16, (threadgroup half4*)(&sB[0][br][bc]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k0 = 0u, buf = 0u; k0 < K; k0 += 32u, buf ^= 1u) {
+            const uint k_nxt = k0 + 32u;
+            const bool has_nxt = k_nxt < K;
+            if (has_nxt) {
+                const uint nb = buf ^ 1u;
+                threadgroup half4* sa_dst = (threadgroup half4*)(&sA[nb][ar][ac]);
+                if (gm_ok) {
+                    const device half4* xp = (const device half4*)(x_base + k_nxt + ac);
+                    sa_dst[0] = xp[0]; sa_dst[1] = xp[1]; sa_dst[2] = xp[2]; sa_dst[3] = xp[3];
+                } else {
+                    sa_dst[0] = half4(0.0h); sa_dst[1] = half4(0.0h); sa_dst[2] = half4(0.0h); sa_dst[3] = half4(0.0h);
+                }
+                tfc_dequant16_to_tg(rw, rs, rbi, k_nxt + bc, FC_LIN_QS0, FC_LIN_A16, (threadgroup half4*)(&sB[nb][br][bc]));
+            }
+            simdgroup_half8x8 a[4], b[4];
+            #pragma clang loop unroll(full)
+            for (uint im = 0u; im < 4u; ++im) simdgroup_load(a[im], &sA[buf][sg_m + 8u * im][0], 32);
+            #pragma clang loop unroll(full)
+            for (uint in_ = 0u; in_ < 4u; ++in_) simdgroup_load(b[in_], &sB[buf][sg_n + 8u * in_][0], 32, ulong2(0, 0), true);
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_half8x8 an[4], bn[4];
+                if (kk < 24u) {
+                    #pragma clang loop unroll(full)
+                    for (uint im = 0u; im < 4u; ++im) simdgroup_load(an[im], &sA[buf][sg_m + 8u * im][kk + 8u], 32);
+                    #pragma clang loop unroll(full)
+                    for (uint in_ = 0u; in_ < 4u; ++in_) simdgroup_load(bn[in_], &sB[buf][sg_n + 8u * in_][kk + 8u], 32, ulong2(0, 0), true);
+                }
+                #pragma clang loop unroll(full)
+                for (uint im = 0u; im < 4u; ++im)
+                    #pragma clang loop unroll(full)
+                    for (uint in_ = 0u; in_ < 4u; ++in_) simdgroup_multiply_accumulate(acc[im][in_], a[im], b[in_], acc[im][in_]);
+                if (kk < 24u) {
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 4u; ++i) { a[i] = an[i]; b[i] = bn[i]; }
+                }
+            }
+            if (has_nxt) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
     half2 sc_h, bi_h;
     {
         threadgroup half4* sa_dst = (threadgroup half4*)(&sA[0][ar][ac]);
@@ -1042,6 +1337,7 @@ kernel void tfc_lin_tiled_impl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+    }
 
     const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
     #pragma clang loop unroll(full)
@@ -1110,6 +1406,60 @@ kernel void tfc_sw_tiled(
     const ulong w_row = ulong(gn_ld) * KW, s_row = ulong(gn_ld) * KG;
     const device half* x_base = X + ulong(gm_ok ? gm_ld : 0u) * K;
 
+    if (!qscheme_is_q4_g64(FC_LIN_QS0) || !qscheme_is_q4_g64(FC_LIN_QS1)) {
+        const uint code_p = is_u ? FC_LIN_QS1 : FC_LIN_QS0;
+        const ulong rb = qscheme_row_bytes(K, code_p);
+        const ulong sb_row = ulong(qscheme_groups(K, code_p)) * 2ul;
+        const device uchar* rw = Wp + ulong(gn_ld) * rb;
+        const device uchar* rs = Sp + ulong(gn_ld) * sb_row;
+        const device uchar* rbi = Bp + ulong(gn_ld) * sb_row;
+        {
+            threadgroup half4* sa_dst = (threadgroup half4*)(&sA[0][ar][ac]);
+            threadgroup half4* sb_dst = (threadgroup half4*)(is_u ? &sBu[0][br][bc] : &sBg[0][br][bc]);
+            if (gm_ok) {
+                const device half4* xp = (const device half4*)(x_base + ac);
+                sa_dst[0] = xp[0]; sa_dst[1] = xp[1]; sa_dst[2] = xp[2]; sa_dst[3] = xp[3];
+            } else {
+                sa_dst[0] = half4(0.0h); sa_dst[1] = half4(0.0h); sa_dst[2] = half4(0.0h); sa_dst[3] = half4(0.0h);
+            }
+            tfc_dequant16_to_tg(rw, rs, rbi, bc, code_p, FC_LIN_A16, sb_dst);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k0 = 0u, buf = 0u; k0 < K; k0 += 32u, buf ^= 1u) {
+            const uint k_nxt = k0 + 32u;
+            const bool has_nxt = k_nxt < K;
+            if (has_nxt) {
+                const uint nb = buf ^ 1u;
+                threadgroup half4* sa_dst = (threadgroup half4*)(&sA[nb][ar][ac]);
+                threadgroup half4* sb_dst = (threadgroup half4*)(is_u ? &sBu[nb][br][bc] : &sBg[nb][br][bc]);
+                if (gm_ok) {
+                    const device half4* xp = (const device half4*)(x_base + k_nxt + ac);
+                    sa_dst[0] = xp[0]; sa_dst[1] = xp[1]; sa_dst[2] = xp[2]; sa_dst[3] = xp[3];
+                } else {
+                    sa_dst[0] = half4(0.0h); sa_dst[1] = half4(0.0h); sa_dst[2] = half4(0.0h); sa_dst[3] = half4(0.0h);
+                }
+                tfc_dequant16_to_tg(rw, rs, rbi, k_nxt + bc, code_p, FC_LIN_A16, sb_dst);
+            }
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_half8x8 a[4], bg[2], bu[2];
+                #pragma clang loop unroll(full)
+                for (uint im = 0u; im < 4u; ++im) simdgroup_load(a[im], &sA[buf][sg_m + 8u * im][kk], 32);
+                simdgroup_load(bg[0], &sBg[buf][sg_n][kk],      32, ulong2(0, 0), true);
+                simdgroup_load(bg[1], &sBg[buf][sg_n + 8u][kk], 32, ulong2(0, 0), true);
+                simdgroup_load(bu[0], &sBu[buf][sg_n][kk],      32, ulong2(0, 0), true);
+                simdgroup_load(bu[1], &sBu[buf][sg_n + 8u][kk], 32, ulong2(0, 0), true);
+                #pragma clang loop unroll(full)
+                for (uint im = 0u; im < 4u; ++im) {
+                    simdgroup_multiply_accumulate(ag[im][0], a[im], bg[0], ag[im][0]);
+                    simdgroup_multiply_accumulate(ag[im][1], a[im], bg[1], ag[im][1]);
+                    simdgroup_multiply_accumulate(au[im][0], a[im], bu[0], au[im][0]);
+                    simdgroup_multiply_accumulate(au[im][1], a[im], bu[1], au[im][1]);
+                }
+            }
+            if (has_nxt) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
     half2 sc_h, bi_h;
     {
         threadgroup half4* sa_dst = (threadgroup half4*)(&sA[0][ar][ac]);
@@ -1200,6 +1550,7 @@ kernel void tfc_sw_tiled(
             tfc_tiled_dequant_store(nuq, sc_h, bi_h, sb_dst);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+    }
     }
 
     const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;

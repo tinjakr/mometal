@@ -379,7 +379,9 @@ void test_embedded_metallibs_and_tfc_ops() {
     id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
 
     const size_t total_emb = mi::total_embedded_metallib_bytes();
-    check(total_emb > 0u && total_emb < (5ull << 20u), "embedded_metallibs_present_and_under_5mb");
+    // Dynamic-quant TFC specializations (and M5 Metal 4.0 NAX dynamic kernels) grow total embedded
+    // metallib blobs from ~4.5 MiB to ~5.5 MiB; raise the embedded-size sanity cap to 8 MiB.
+    check(total_emb > 0u && total_emb < (8ull << 20u), "embedded_metallibs_present_and_under_8mb");
     check(mi::find_embedded_metallib("tfc_ops_m30.metallib") != nullptr, "embedded_tfc_ops_m30_present");
     check(mi::find_embedded_metallib("common_m30.metallib") != nullptr, "embedded_common_m30_present");
 

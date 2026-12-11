@@ -50,7 +50,8 @@ struct GdnWeights {
     mi::TensorView A_log, dt_bias;// bf16 [Hv]
     mi::TensorView norm;          // norm.weight bf16 [Dv] (RMSNormGated: used as stored)
 };
-GdnWeights load_gdn(const mi::SafetensorsStore& st, const std::string& prefix);
+GdnWeights load_gdn(const mi::SafetensorsStore& st, const std::string& prefix,
+                    const mi::QuantConfigMap* qcfg = nullptr, const BranchDims* bd = nullptr);
 
 // Attention weights ("model.layers.<i>.self_attn"), with the QSA indexer's when the model has one.
 struct AttnWeights {
@@ -58,7 +59,8 @@ struct AttnWeights {
     mi::TensorView q_norm, k_norm;// bf16 [Dh], folded (1 + w)
     QsaWeights idx;               // "indexer.*" (idx.proj.out == 0: none)
 };
-AttnWeights load_attn(const mi::SafetensorsStore& st, const std::string& prefix);
+AttnWeights load_attn(const mi::SafetensorsStore& st, const std::string& prefix,
+                      const mi::QuantConfigMap* qcfg = nullptr, const BranchDims* bd = nullptr);
 
 // State of one recurrent layer: conv taps float32 [K - 1, C] (oldest first) and the delta-rule state float32 [Hv, Dv, Dk].
 // conv_next is a second conv-tap buffer: encode_gdn for 1..8 rows writes the new taps there and swaps it with conv.

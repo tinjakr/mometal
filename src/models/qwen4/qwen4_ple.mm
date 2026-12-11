@@ -148,7 +148,11 @@ public:
                     }
                     const mi::Json& t = it->second.hdr[key];
                     const int64_t a = t["data_offsets"][0].as_int(-1), b = t["data_offsets"][1].as_int(-1);
-                    const size_t rb = (k == 0) ? row_dim / 2 : (row_dim / 64) * 2;   // Q4 words; BF16 scales / biases per group
+                    const auto& sh_arr = t["shape"].as_array();
+                    const mi::DType tdt = mi::parse_dtype(t["dtype"].as_string());
+                    const size_t rb = (sh_arr.size() == 2 && sh_arr[1].as_int(0) > 0)
+                        ? (static_cast<size_t>(sh_arr[1].as_int()) * mi::dtype_size(tdt))
+                        : ((k == 0) ? row_dim / 2 : (row_dim / 64) * 2);
                     if (a < 0 || b < a || static_cast<uint64_t>(b) > it->second.data_bytes) { close(); return false; }
                     parts[k] = Part{it->second.data + a, rb, static_cast<size_t>(b - a)};
                 }
@@ -216,7 +220,7 @@ public:
     }
 
     bool open(const std::string& model_dir, const std::string& shard_prefix, const std::vector<uint64_t>& head_offsets,
-              const std::vector<uint64_t>& head_sizes, uint32_t row_dim) {
+              const std::vector<uint64_t>& head_sizes, uint32_t row_dim, const mi::QuantConfigMap* qcfg = nullptr) {
         close();
         try {
             page_ = static_cast<size_t>(getpagesize());
@@ -228,6 +232,17 @@ public:
             if (!idx.is_object() || !idx.contains("weight_map") || !idx["weight_map"].is_object()) return false;
             const auto& wm = idx["weight_map"].as_object();
             if (wm.find(shard_prefix + "0.weight") == wm.end()) return false;
+
+            mi::QuantConfigMap local_qcfg;
+            const mi::QuantConfigMap* active_qcfg = qcfg;
+            if (active_qcfg == nullptr) {
+                try {
+                    local_qcfg = mi::QuantConfigMap::from_config_file(model_dir + "/config.json");
+                } catch (...) {
+                    local_qcfg = mi::QuantConfigMap{};
+                }
+                active_qcfg = &local_qcfg;
+            }
 
             struct MappedFile { const uint8_t* data = nullptr; size_t data_bytes = 0; mi::Json hdr; };
             std::map<std::string, MappedFile> files;
@@ -279,6 +294,21 @@ public:
                 return true;
             };
 
+            // Optional scalar weight_scale next to shards (e.g. ...ngram_embedding.weight_scale in oQ4e/oQ3e).
+            weight_scale_ = 1.0f;
+            if (shard_prefix.size() > 7u && shard_prefix.compare(shard_prefix.size() - 7u, 7u, "shards.") == 0) {
+                const std::string ws_key = shard_prefix.substr(0, shard_prefix.size() - 7u) + "weight_scale";
+                const uint8_t* ws_ptr = nullptr;
+                size_t ws_nbytes = 0;
+                mi::DType ws_dt = mi::DType::UNKNOWN;
+                std::vector<int64_t> ws_sh;
+                if (parse_tensor(ws_key, ws_ptr, ws_nbytes, ws_dt, ws_sh) &&
+                    (ws_dt == mi::DType::BF16 || ws_dt == mi::DType::F16 || ws_dt == mi::DType::F32) &&
+                    ws_nbytes >= mi::dtype_size(ws_dt)) {
+                    weight_scale_ = read_scalar(ws_ptr, ws_dt, 0u);
+                }
+            }
+
             auto is_float_dt = [](mi::DType d) { return d == mi::DType::BF16 || d == mi::DType::F16 || d == mi::DType::F32; };
             auto dt_bytes = [](mi::DType d) -> size_t { return d == mi::DType::F32 ? 4u : 2u; };
             uint64_t total_rows = 0;
@@ -294,10 +324,11 @@ public:
                     !parse_tensor(base + ".scales", sh.s_ptr, sh.s_bytes, sh.s_dtype, ssh) || ssh.size() != 2 ||
                     !parse_tensor(base + ".biases", sh.b_ptr, sh.b_bytes, sh.b_dtype, bsh) || bsh != ssh ||
                     !is_float_dt(sh.s_dtype) || !is_float_dt(sh.b_dtype) || wsh[0] <= 0 || ssh[0] != wsh[0] ||
-                    static_cast<uint64_t>(wsh[1]) * 8ull != row_dim || ssh[1] <= 0) {
+                    wsh[1] <= 0 || ssh[1] <= 0) {
                     close();
                     return false;
                 }
+                const mi::QuantSpec sh_spec = active_qcfg->resolve_quantized(base, wsh[1], ssh[1], row_dim);
                 const uint64_t w_need = static_cast<uint64_t>(wsh[0]) * static_cast<uint64_t>(wsh[1]) * 4ull;
                 const uint64_t s_need = static_cast<uint64_t>(ssh[0]) * static_cast<uint64_t>(ssh[1]) * dt_bytes(sh.s_dtype);
                 const uint64_t b_need = static_cast<uint64_t>(bsh[0]) * static_cast<uint64_t>(bsh[1]) * dt_bytes(sh.b_dtype);
@@ -308,10 +339,11 @@ public:
                 if (s == 0) {
                     in_dim_ = row_dim;
                     groups_per_row_ = static_cast<uint32_t>(ssh[1]);
+                    spec_ = sh_spec;
                     if ((in_dim_ % groups_per_row_) != 0 || ((in_dim_ / groups_per_row_) & 7u) != 0u) { close(); return false; }
                     first_rows = static_cast<uint64_t>(wsh[0]);
                 } else {
-                    if (static_cast<uint32_t>(ssh[1]) != groups_per_row_) { close(); return false; }
+                    if (sh_spec != spec_ || static_cast<uint32_t>(ssh[1]) != groups_per_row_) { close(); return false; }
                     if (static_cast<uint64_t>(wsh[0]) != first_rows) uniform = false;
                 }
                 sh.rows = static_cast<uint64_t>(wsh[0]);
@@ -345,9 +377,12 @@ public:
         groups_per_row_ = 0;
         uniform_rows_ = 0;
         total_rows_ = 0;
+        spec_ = mi::QuantSpec::q4_g64();
+        weight_scale_ = 1.0f;
     }
 
     bool ok() const { return !shards_.empty(); }
+    const mi::QuantSpec& quant_spec() const { return spec_; }
 
     void locate(uint32_t h, int r, size_t& si, uint64_t& lr) const {
         const uint64_t rr = (r >= 0 && static_cast<uint64_t>(r) < head_sizes_[h]) ? static_cast<uint64_t>(r) : 0ull;
@@ -367,60 +402,74 @@ public:
         uint64_t lr = 0;
         locate(h, r, si, lr);
         const Shard& sh = shards_[si];
-        const uint32_t words_per_row = in_dim_ >> 3;
         const uint32_t gsize = in_dim_ / groups_per_row_;
-        const uint32_t words_per_g = gsize >> 3;
-        const uint8_t* wr = sh.w_ptr + static_cast<size_t>(lr) * words_per_row * 4u;
+        const size_t row_bytes = spec_.row_bytes(in_dim_);
+        const uint8_t* wr = sh.w_ptr + static_cast<size_t>(lr) * row_bytes;
+        const float wscale = weight_scale_;
+        if (spec_.bits == 4u) {
+            const uint32_t words_per_g = gsize >> 3;
+            for (uint32_t g = 0; g < groups_per_row_; ++g) {
+                const size_t sidx = static_cast<size_t>(lr) * groups_per_row_ + g;
+                const float sc = read_scalar(sh.s_ptr, sh.s_dtype, sidx) * wscale;
+                const float bi = read_scalar(sh.b_ptr, sh.b_dtype, sidx) * wscale;
+                const uint8_t* wg = wr + static_cast<size_t>(g) * words_per_g * 4u;
+                float* dg = dst + static_cast<size_t>(g) * gsize;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                const float32x4_t vsc = vdupq_n_f32(sc);
+                const float32x4_t vbi = vdupq_n_f32(bi);
+                const uint8x8_t vmask = vdup_n_u8(0x0Fu);
+                uint32_t wi = 0;
+                for (; wi + 2u <= words_per_g; wi += 2u) {
+                    uint8x8_t raw = vld1_u8(wg + static_cast<size_t>(wi) * 4u);
+                    uint8x8_t lo = vand_u8(raw, vmask);
+                    uint8x8_t hi = vshr_n_u8(raw, 4);
+                    uint16x8_t u16_0 = vmovl_u8(vzip1_u8(lo, hi));
+                    uint16x8_t u16_1 = vmovl_u8(vzip2_u8(lo, hi));
+                    float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_0)));
+                    float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(u16_0));
+                    float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_1)));
+                    float32x4_t f3 = vcvtq_f32_u32(vmovl_high_u16(u16_1));
+                    vst1q_f32(dg + wi * 8u + 0u,  vfmaq_f32(vbi, f0, vsc));
+                    vst1q_f32(dg + wi * 8u + 4u,  vfmaq_f32(vbi, f1, vsc));
+                    vst1q_f32(dg + wi * 8u + 8u,  vfmaq_f32(vbi, f2, vsc));
+                    vst1q_f32(dg + wi * 8u + 12u, vfmaq_f32(vbi, f3, vsc));
+                }
+                if (wi < words_per_g) {
+                    uint8_t tail[8] = {};
+                    std::memcpy(tail, wg + static_cast<size_t>(wi) * 4u, 4);
+                    uint8x8_t raw = vld1_u8(tail);
+                    uint8x8_t lo = vand_u8(raw, vmask);
+                    uint8x8_t hi = vshr_n_u8(raw, 4);
+                    uint16x8_t u16_0 = vmovl_u8(vzip1_u8(lo, hi));
+                    float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_0)));
+                    float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(u16_0));
+                    vst1q_f32(dg + wi * 8u + 0u, vfmaq_f32(vbi, f0, vsc));
+                    vst1q_f32(dg + wi * 8u + 4u, vfmaq_f32(vbi, f1, vsc));
+                }
+#else
+                for (uint32_t wi = 0; wi < words_per_g; ++wi) {
+                    uint32_t word = 0;
+                    std::memcpy(&word, wg + static_cast<size_t>(wi) * 4u, 4);
+                    for (uint32_t b = 0; b < 8u; ++b) dg[wi * 8u + b] = static_cast<float>((word >> (4u * b)) & 0xFu) * sc + bi;
+                }
+#endif
+            }
+            return;
+        }
+        const size_t group_w_bytes = (static_cast<size_t>(gsize) * spec_.bits) >> 3u;
+        uint8_t codes_buf[128];
         for (uint32_t g = 0; g < groups_per_row_; ++g) {
             const size_t sidx = static_cast<size_t>(lr) * groups_per_row_ + g;
-            const float sc = read_scalar(sh.s_ptr, sh.s_dtype, sidx);
-            const float bi = read_scalar(sh.b_ptr, sh.b_dtype, sidx);
-            const uint8_t* wg = wr + static_cast<size_t>(g) * words_per_g * 4u;
+            const float sc = read_scalar(sh.s_ptr, sh.s_dtype, sidx) * wscale;
+            const float bi = read_scalar(sh.b_ptr, sh.b_dtype, sidx) * wscale;
+            mi::unpack_mlx_affine_codes_u8(wr + static_cast<size_t>(g) * group_w_bytes, gsize, spec_.bits, codes_buf);
             float* dg = dst + static_cast<size_t>(g) * gsize;
-#if defined(__aarch64__) || defined(__ARM_NEON)
-            const float32x4_t vsc = vdupq_n_f32(sc);
-            const float32x4_t vbi = vdupq_n_f32(bi);
-            const uint8x8_t vmask = vdup_n_u8(0x0Fu);
-            uint32_t wi = 0;
-            for (; wi + 2u <= words_per_g; wi += 2u) {
-                uint8x8_t raw = vld1_u8(wg + static_cast<size_t>(wi) * 4u);
-                uint8x8_t lo = vand_u8(raw, vmask);
-                uint8x8_t hi = vshr_n_u8(raw, 4);
-                uint16x8_t u16_0 = vmovl_u8(vzip1_u8(lo, hi));
-                uint16x8_t u16_1 = vmovl_u8(vzip2_u8(lo, hi));
-                float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_0)));
-                float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(u16_0));
-                float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_1)));
-                float32x4_t f3 = vcvtq_f32_u32(vmovl_high_u16(u16_1));
-                vst1q_f32(dg + wi * 8u + 0u,  vfmaq_f32(vbi, f0, vsc));
-                vst1q_f32(dg + wi * 8u + 4u,  vfmaq_f32(vbi, f1, vsc));
-                vst1q_f32(dg + wi * 8u + 8u,  vfmaq_f32(vbi, f2, vsc));
-                vst1q_f32(dg + wi * 8u + 12u, vfmaq_f32(vbi, f3, vsc));
-            }
-            if (wi < words_per_g) {
-                uint8_t tail[8] = {};
-                std::memcpy(tail, wg + static_cast<size_t>(wi) * 4u, 4);
-                uint8x8_t raw = vld1_u8(tail);
-                uint8x8_t lo = vand_u8(raw, vmask);
-                uint8x8_t hi = vshr_n_u8(raw, 4);
-                uint16x8_t u16_0 = vmovl_u8(vzip1_u8(lo, hi));
-                float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_0)));
-                float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(u16_0));
-                vst1q_f32(dg + wi * 8u + 0u, vfmaq_f32(vbi, f0, vsc));
-                vst1q_f32(dg + wi * 8u + 4u, vfmaq_f32(vbi, f1, vsc));
-            }
-#else
-            for (uint32_t wi = 0; wi < words_per_g; ++wi) {
-                uint32_t word = 0;
-                std::memcpy(&word, wg + static_cast<size_t>(wi) * 4u, 4);
-                for (uint32_t b = 0; b < 8u; ++b) dg[wi * 8u + b] = static_cast<float>((word >> (4u * b)) & 0xFu) * sc + bi;
-            }
-#endif
+            for (uint32_t i = 0; i < gsize; ++i) dg[i] = static_cast<float>(codes_buf[i]) * sc + bi;
         }
     }
 
     void advise(uint32_t h, const int* rows, uint32_t n) const {
-        const size_t w_rb = in_dim_ / 2u;
+        const size_t w_rb = spec_.row_bytes(in_dim_);
         for (uint32_t i = 0; i < n; ++i) {
             size_t si = 0;
             uint64_t lr = 0;
@@ -456,6 +505,8 @@ private:
     uint32_t in_dim_ = 0, groups_per_row_ = 0;
     uint64_t uniform_rows_ = 0, total_rows_ = 0;
     size_t page_ = 16384;
+    mi::QuantSpec spec_ = mi::QuantSpec::q4_g64();
+    float weight_scale_ = 1.0f;
 };
 
 constexpr uint32_t kSlots = 3;          // staging buffers for the gathered rows: up to 3 chunks in flight (run_triple)
@@ -502,7 +553,7 @@ Ple::Ple() : impl_(std::make_unique<Impl>()) {}
 Ple::~Ple() = default;
 
 void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::SafetensorsStore& st, const PleConfig& c,
-               const Dims& d) {
+               const Dims& d, const mi::QuantConfigMap* qcfg) {
     impl_ = std::make_unique<Impl>();   // a fresh state on re-init
     Impl& I = *impl_;
     I.c = c;
@@ -533,7 +584,7 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     for (uint32_t h = 0; h < I.heads; ++h) {
         auto t = std::make_unique<mi::CpuMmapQ4Weight>();
         const std::string name = pre + "ple_embedding.ngram_embedding." + std::to_string(h);
-        if (!t->open(model_dir, name)) {
+        if (!t->open(model_dir, name, I.row_dim, qcfg)) {
             if (h == 0) {
                 opened_per_head = false;
                 break;
@@ -556,8 +607,8 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
         for (uint32_t h = 0; h < I.heads; ++h)
             if (I.hash->sizes[h] > 0x7FFFFFFFull) throw std::runtime_error("Ple: table rows exceed the gather's int row index");
         auto sh = std::make_unique<ShardedMmapQ4Table>();
-        if (!sh->open(model_dir, pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim) &&
-            !sh->open(model_dir, "language_model." + pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim))
+        if (!sh->open(model_dir, pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim, qcfg) &&
+            !sh->open(model_dir, "language_model." + pre + "ple_embedding.ngram_embedding.shards.", I.hash->offsets, I.hash->sizes, I.row_dim, qcfg))
             throw std::runtime_error("Ple: cannot open n-gram table " + pre + "ple_embedding.ngram_embedding.{0..|shards.0..} in " + model_dir);
         I.sharded = std::move(sh);
         I.sharded_readahead = allow_readahead;
@@ -566,8 +617,8 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     mach_timebase_info(&tb);
     I.cold_ticks = 20000ull * tb.denom / std::max<uint32_t>(tb.numer, 1u);   // 20 us: a warm row reads in well under 1 us
 
-    I.key = load_q4w(st, pre + "key_proj");
-    I.val = load_q4w(st, pre + "value_proj");
+    I.key = load_q4w(st, pre + "key_proj", qcfg, I.E);
+    I.val = load_q4w(st, pre + "value_proj", qcfg, I.E);
     if (I.key.experts != 0 || I.key.out != I.C || I.key.in != I.E)
         throw std::runtime_error("Ple: key_proj is not [HC * D, ple_embed_dim]");
     if (I.val.experts != 0 || I.val.out != d.D || I.val.in != I.E)
@@ -582,10 +633,12 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
     if (d.D == 0u || d.HC == 0u || I.E == 0u || d.D % (4u * PLE_GATE_TG) != 0u || d.D > 4u * PLE_GATE_TG * 8u ||
         (I.C % PLE_CONV_TG) != 0u || I.E % 64u != 0u || d.D % 64u != 0u || c.conv_kernel < 1u || c.ngram_size < 1u)
         throw std::runtime_error("Ple: unsupported PLE dimensions for offline TFC kernels");
-    const bool key_a16 = (I.key.w.offset % 16u == 0u);
-    const bool val_a16 = (I.val.w.offset % 16u == 0u);
-    const bool key_a8  = (I.key.w.offset % 8u == 0u);
-    const bool val_a8  = (I.val.w.offset % 8u == 0u);
+    const bool key_a16 = (I.key.w.offset % 16u == 0u) && (I.key.row_bytes() % 16u == 0u);
+    const bool val_a16 = (I.val.w.offset % 16u == 0u) && (I.val.row_bytes() % 16u == 0u);
+    const bool key_a8  = (I.key.w.offset % 8u == 0u)  && (I.key.row_bytes() % 8u == 0u);
+    const bool val_a8  = (I.val.w.offset % 8u == 0u)  && (I.val.row_bytes() % 8u == 0u);
+    const uint32_t key_qs = I.key.scheme_code();
+    const uint32_t val_qs = I.val.scheme_code();
 
     @autoreleasepool {
         id<MTLLibrary> ops_lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_ops_m30.metallib");
@@ -593,28 +646,33 @@ void Ple::init(id<MTLDevice> dev, const std::string& model_dir, const mi::Safete
         if (ops_lib == nil || hp_lib == nil)
             throw std::runtime_error("Ple: embedded tfc_ops/tfc_hc_ple metallibs unavailable");
 
+        auto with_qs = [](std::vector<std::pair<uint32_t, uint32_t>> v, uint32_t qs) {
+            if (qs != 0u) v.push_back({mi::fc::FC_QUANT_SCHEME, qs});
+            return v;
+        };
+
         for (uint32_t mr = 1u; mr <= 4u; ++mr) {
             const std::string gname = "tfc_gemv_q4_m" + std::to_string(mr);
             I.pso[PL_KEY1 + int(mr - 1u)] = ple_tfc_pipeline(
                 dev, ops_lib, gname,
-                {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}},
+                with_qs({{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}}, key_qs),
                 {{mi::fc::FC_ALIGNED16, key_a16}, {mi::fc::FC_ADD_RESIDUAL, false}, {mi::fc::FC_SKIP_LOGITS, false}});
             I.pso[PL_VAL1 + int(mr - 1u)] = ple_tfc_pipeline(
                 dev, ops_lib, gname,
-                {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}},
+                with_qs({{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}, {mi::fc::FC_EPILOGUE, 0u}}, val_qs),
                 {{mi::fc::FC_ALIGNED16, val_a16}, {mi::fc::FC_ADD_RESIDUAL, false}, {mi::fc::FC_SKIP_LOGITS, false}});
         }
         I.pso[PL_KEY8] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_gemm_m8_tn4",
-                                          {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}},
+                                          with_qs({{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}}, key_qs),
                                           {{mi::fc::FC_ALIGNED16, key_a8}});
         I.pso[PL_KEYT] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_tiled_q4_store",
-                                          {{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}},
+                                          with_qs({{mi::fc::FC_DIM_N, I.C}, {mi::fc::FC_DIM_K, I.E}}, key_qs),
                                           {{mi::fc::FC_ALIGNED16, key_a8}});
         I.pso[PL_VAL8] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_gemm_m8_tn2",
-                                          {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}},
+                                          with_qs({{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}}, val_qs),
                                           {{mi::fc::FC_ALIGNED16, val_a8}});
         I.pso[PL_VALT] = ple_tfc_pipeline(dev, hp_lib, "tfc_ple_tiled_q4_store",
-                                          {{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}},
+                                          with_qs({{mi::fc::FC_DIM_N, d.D}, {mi::fc::FC_DIM_K, I.E}}, val_qs),
                                           {{mi::fc::FC_ALIGNED16, val_a8}});
         const uint32_t nv = d.D / (4u * PLE_GATE_TG);
         const uint32_t nv_cap = (nv <= 1u) ? 1u : ((nv <= 2u) ? 2u : ((nv <= 4u) ? 4u : 8u));
@@ -871,6 +929,15 @@ void Ple::set_host_state(const std::vector<int64_t>& hist, bool valid) {
     I.prepared_M = 0;
     I.marked = false;
     I.keep_n = 0;
+}
+
+mi::QuantSpec Ple::key_quant_spec() const { return impl_->key.qspec; }
+mi::QuantSpec Ple::val_quant_spec() const { return impl_->val.qspec; }
+mi::QuantSpec Ple::table_quant_spec() const {
+    const Impl& I = *impl_;
+    if (I.sharded) return I.sharded->quant_spec();
+    if (!I.tables.empty() && I.tables[0]) return I.tables[0]->quant_spec();
+    return mi::QuantSpec::q4_g64();
 }
 
 }  // namespace q4m

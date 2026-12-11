@@ -54,6 +54,7 @@ set(MOMETAL_INCLUDE_DIRS
 # Plus an INTERFACE `mometal_core` alias so existing tests/tools linking `mometal_core` remain seamless.
 # ------------------------------------------------------------------------------
 add_library(mometal_host STATIC
+    src/core/quant_spec.cpp
     src/core/sampler.cpp
     src/text/tokenizer.cpp
     src/text/chat_templates.cpp
@@ -397,6 +398,14 @@ if(BUILD_TESTING)
     target_compile_options(test_v2_invariants PRIVATE -Werror)
     add_test(NAME test_v2_invariants COMMAND test_v2_invariants)
 
+    # Pure-CPU dynamic/mixed-bit affine quantization tests + reference checkpoint dry-load (links ONLY mometal_host).
+    add_executable(test_dynamic_quant_cpu tests/test_dynamic_quant_cpu.cpp)
+    target_link_libraries(test_dynamic_quant_cpu PRIVATE mometal_host)
+    target_compile_definitions(test_dynamic_quant_cpu PRIVATE MOMETAL_REF_CONFIGS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/reference-configs")
+    mometal_target_defaults(test_dynamic_quant_cpu)
+    target_compile_options(test_dynamic_quant_cpu PRIVATE -Werror)
+    add_test(NAME test_dynamic_quant_cpu COMMAND test_dynamic_quant_cpu)
+
     # Phase 0 v2 GPU & hardware gates: archive stress, AGX occupancy, SIP fallback, zero-swap guard.
     add_executable(test_v2_gpu_gates tests/test_v2_gpu_gates.mm)
     target_link_libraries(test_v2_gpu_gates PRIVATE mometal_core)
@@ -440,7 +449,7 @@ if(BUILD_TESTING)
     # The MoE test compiles src/models/qwen4/qwen4_moe.mm into itself to read the block's intermediate buffers.
     add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/core/safetensors.mm src/core/metal_ctx.mm)
     target_include_directories(test_qwen4_moe PRIVATE ${MOMETAL_INCLUDE_DIRS})
-    target_link_libraries(test_qwen4_moe PRIVATE mometal_embedded_shaders "-framework Metal" "-framework Foundation")
+    target_link_libraries(test_qwen4_moe PRIVATE mometal_host mometal_embedded_shaders "-framework Metal" "-framework Foundation")
     mometal_target_defaults(test_qwen4_moe)
     target_compile_options(test_qwen4_moe PRIVATE -Werror)
     foreach(_test IN ITEMS test_qwen4_hc test_qwen4_moe test_qwen4_ple test_qwen4_layers test_qwen4_ane)

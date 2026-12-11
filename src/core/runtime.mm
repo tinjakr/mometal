@@ -6,6 +6,7 @@
 #include "json.hpp"
 #include "lfm3.hpp"
 #include "metal_ctx.hpp"
+#include "quant_spec.hpp"
 #include "qwen38.hpp"
 #include "qwen4.hpp"
 #include "safetensors.hpp"
@@ -80,7 +81,18 @@ std::unique_ptr<Model> RuntimeContext::load_model(const ModelLoadConfig& cfg) {
 #ifdef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
         const bool models_off = true;
 #else
-        const bool models_off = (cfg.ane_dir == "off" || cfg.ane_dir == "none");
+        bool models_off = (cfg.ane_dir == "off" || cfg.ane_dir == "none");
+        if (!models_off) {
+            try {
+                const QuantConfigMap qcfg = QuantConfigMap::from_config_file(dir + "/config.json");
+                if (qcfg.loaded() && (!qcfg.default_spec().is_q4_g64() || qcfg.num_overrides() > 0u)) {
+                    models_off = true;
+                    std::fprintf(stderr,
+                                 "[mometal] Qwen4 dynamic/mixed-bit quantization active: running prefill on GPU-only\n");
+                }
+            } catch (...) {
+            }
+        }
 #endif
         if (cfg.ane_share_explicit && cfg.ane_share_layers > 0) {
             std::fprintf(stderr,

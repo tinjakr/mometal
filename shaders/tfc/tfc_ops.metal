@@ -5,6 +5,7 @@
 #include "../mometal_fc.h"
 #include "../mometal_abi.h"
 #include "../core/mometal_load.h"
+#include "../core/mometal_quant.h"
 #include "../core/mometal_epilogue.h"
 #include "../core/kv_codec.h"
 
@@ -23,6 +24,10 @@ constant uint FC_TFC_DIM_VOCAB     [[function_constant(FC_DIM_VOCAB)]];
 constant uint FC_TFC_HC_BRANCHES   [[function_constant(FC_HC_BRANCHES)]];
 constant uint FC_TFC_CONV_WIDTH    [[function_constant(FC_CONV_WIDTH)]];
 constant bool FC_TFC_SKIP_LOGITS   [[function_constant(FC_SKIP_LOGITS)]];
+constant uint FC_TFC_QS_RAW        [[function_constant(FC_QUANT_SCHEME)]];
+constant bool HAS_FC_TFC_QS        = is_function_constant_defined(FC_TFC_QS_RAW);
+constant uint FC_TFC_QS            = HAS_FC_TFC_QS ? FC_TFC_QS_RAW : 0u;
+constant uint FC_TFC_QS0           = qscheme_lane(FC_TFC_QS, 0u);
 
 // ============================================================================
 // 1. ANE 32x32 Bank-Conflict-Free Transpose (replaces kgen_ane.cpp)
@@ -133,12 +138,31 @@ kernel void tfc_embed_q4_rows(
     if (w >= KW) return;
     uint t = ids[r];
     if (t >= V) t = 0u;
-    const uint q = tfc_ld_u32(W, ulong(t) * KW + w);
-    const float sc = tfc_bf16f(tfc_ld_u16(S, ulong(t) * KG + (w >> 3u)));
-    const float bi = tfc_bf16f(tfc_ld_u16(B, ulong(t) * KG + (w >> 3u)));
     device float* y = Y + ulong(r) * D + (w << 3u);
-    #pragma clang loop unroll(full)
-    for (uint j = 0u; j < 8u; ++j) y[j] = fma(sc, float((q >> (4u * j)) & 0xFu), bi);
+    if (qscheme_is_q4_g64(FC_TFC_QS0)) {
+        const uint q = tfc_ld_u32(W, ulong(t) * KW + w);
+        const float sc = tfc_bf16f(tfc_ld_u16(S, ulong(t) * KG + (w >> 3u)));
+        const float bi = tfc_bf16f(tfc_ld_u16(B, ulong(t) * KG + (w >> 3u)));
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) y[j] = fma(sc, float((q >> (4u * j)) & 0xFu), bi);
+    } else {
+        const uint k_elem = w << 3u;
+        const ulong rb = qscheme_row_bytes(D, FC_TFC_QS0);
+        const ulong sb_row = ulong(qscheme_groups(D, FC_TFC_QS0)) * 2ul;
+        const device uchar* rw = W + ulong(t) * rb;
+        const float4 f0 = tfc_unpack4_codes_f4(rw, k_elem,      FC_TFC_QS0);
+        const float4 f1 = tfc_unpack4_codes_f4(rw, k_elem + 4u, FC_TFC_QS0);
+        if (qscheme_is_unquant(FC_TFC_QS0)) {
+            *(device float4*)(y)      = f0;
+            *(device float4*)(y + 4u) = f1;
+        } else {
+            const uint gi = qscheme_group_idx(k_elem, FC_TFC_QS0);
+            const float sc = tfc_bf16f(tfc_ld_u16_b(S + ulong(t) * sb_row + ulong(gi) * 2ul));
+            const float bi = tfc_bf16f(tfc_ld_u16_b(B + ulong(t) * sb_row + ulong(gi) * 2ul));
+            *(device float4*)(y)      = fma(float4(sc), f0, float4(bi));
+            *(device float4*)(y + 4u) = fma(float4(sc), f1, float4(bi));
+        }
+    }
 }
 
 kernel void tfc_mtp_pick(
@@ -322,33 +346,73 @@ kernel void tfc_gemv_q4_mr_impl(
     #pragma clang loop unroll(full)
     for (uint m = 0u; m < MR; ++m) { acc[m][0] = 0.0f; acc[m][1] = 0.0f; }
 
+    const ulong rb = qscheme_row_bytes(K, FC_TFC_QS0);
+    const ulong sb_row = ulong(qscheme_groups(K, FC_TFC_QS0)) * 2ul;
     for (uint wi = lane * 4u; wi < KW; wi += 128u) {
         const uint k0 = wi << 3u;
         const uint g  = wi >> 3u;
-        uint4 uq[2];
-        float sc[2], bi[2];
-        #pragma clang loop unroll(full)
-        for (uint rr = 0u; rr < 2u; ++rr) {
-            const uint o = min(o0 + rr, N - 1u);
-            uq[rr] = tfc_ld_u32x4(W0, ulong(o) * KW + wi, FC_TFC_ALIGNED16);
-            sc[rr] = tfc_bf16f(tfc_ld_u16(S0, ulong(o) * KG + g));
-            bi[rr] = tfc_bf16f(tfc_ld_u16(B0, ulong(o) * KG + g));
-        }
-        #pragma clang loop unroll(full)
-        for (uint m = 0u; m < MR; ++m) {
-            if (m < M) {
-                half4 xv[8];
-                float xs = 0.0f;
-                const device half4* xp = (const device half4*)(X + ulong(m) * K + k0);
-                #pragma clang loop unroll(full)
-                for (uint j = 0u; j < 8u; ++j) {
-                    const half4 v = xp[j];
-                    xv[j] = v;
-                    xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
+        if (qscheme_is_q4_g64(FC_TFC_QS0)) {
+            uint4 uq[2];
+            float sc[2], bi[2];
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < 2u; ++rr) {
+                const uint o = min(o0 + rr, N - 1u);
+                uq[rr] = tfc_ld_u32x4(W0, ulong(o) * KW + wi, FC_TFC_ALIGNED16);
+                sc[rr] = tfc_bf16f(tfc_ld_u16(S0, ulong(o) * KG + g));
+                bi[rr] = tfc_bf16f(tfc_ld_u16(B0, ulong(o) * KG + g));
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MR; ++m) {
+                if (m < M) {
+                    half4 xv[8];
+                    float xs = 0.0f;
+                    const device half4* xp = (const device half4*)(X + ulong(m) * K + k0);
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0u; j < 8u; ++j) {
+                        const half4 v = xp[j];
+                        xv[j] = v;
+                        xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
+                    }
+                    #pragma clang loop unroll(full)
+                    for (uint rr = 0u; rr < 2u; ++rr) {
+                        acc[m][rr] = fma(sc[rr], tfc_dot32_q4_f16(uq[rr], xv), fma(bi[rr], xs, acc[m][rr]));
+                    }
                 }
-                #pragma clang loop unroll(full)
-                for (uint rr = 0u; rr < 2u; ++rr) {
-                    acc[m][rr] = fma(sc[rr], tfc_dot32_q4_f16(uq[rr], xv), fma(bi[rr], xs, acc[m][rr]));
+            }
+        } else {
+            half4 a0[2], a1[2], a2[2], a3[2], b0[2], b1[2], b2[2], b3[2];
+            float sc[2], bi[2];
+            const uint gi = qscheme_group_idx(k0, FC_TFC_QS0);
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < 2u; ++rr) {
+                const uint o = min(o0 + rr, N - 1u);
+                const device uchar* rw = W0 + ulong(o) * rb;
+                tfc_unpack16_codes_h4(rw, k0,       FC_TFC_QS0, FC_TFC_ALIGNED16, a0[rr], a1[rr], a2[rr], a3[rr]);
+                tfc_unpack16_codes_h4(rw, k0 + 16u, FC_TFC_QS0, FC_TFC_ALIGNED16, b0[rr], b1[rr], b2[rr], b3[rr]);
+                if (qscheme_is_unquant(FC_TFC_QS0)) {
+                    sc[rr] = 1.0f; bi[rr] = 0.0f;
+                } else {
+                    sc[rr] = tfc_bf16f(tfc_ld_u16_b(S0 + ulong(o) * sb_row + ulong(gi) * 2ul));
+                    bi[rr] = tfc_bf16f(tfc_ld_u16_b(B0 + ulong(o) * sb_row + ulong(gi) * 2ul));
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MR; ++m) {
+                if (m < M) {
+                    const device half4* xp = (const device half4*)(X + ulong(m) * K + k0);
+                    const float4 fx0 = float4(xp[0]), fx1 = float4(xp[1]), fx2 = float4(xp[2]), fx3 = float4(xp[3]);
+                    const float4 fx4 = float4(xp[4]), fx5 = float4(xp[5]), fx6 = float4(xp[6]), fx7 = float4(xp[7]);
+                    const float4 s4 = (fx0 + fx1) + (fx2 + fx3) + (fx4 + fx5) + (fx6 + fx7);
+                    const float xs = (s4.x + s4.y) + (s4.z + s4.w);
+                    #pragma clang loop unroll(full)
+                    for (uint rr = 0u; rr < 2u; ++rr) {
+                        const float4 dp = fma(float4(a0[rr]), fx0, float4(a1[rr]) * fx1)
+                                        + fma(float4(a2[rr]), fx2, float4(a3[rr]) * fx3)
+                                        + fma(float4(b0[rr]), fx4, float4(b1[rr]) * fx5)
+                                        + fma(float4(b2[rr]), fx6, float4(b3[rr]) * fx7);
+                        const float raw = (dp.x + dp.y) + (dp.z + dp.w);
+                        acc[m][rr] = qscheme_is_unquant(FC_TFC_QS0) ? (acc[m][rr] + raw) : fma(sc[rr], raw, fma(bi[rr], xs, acc[m][rr]));
+                    }
                 }
             }
         }

@@ -3,6 +3,7 @@
 #include "mometal_fc.h"
 #include "mometal_math.h"
 #include "core/mometal_load.h"
+#include "core/mometal_quant.h"
 using namespace metal;
 
 // ============================================================================
@@ -26,6 +27,10 @@ constant uint FC_DF_GS      [[function_constant(FC_CONV_WIDTH)]];  // conv_group
 constant uint FC_DF_SK      [[function_constant(FC_SPLIT_K)]];     // split-K factor
 constant uint FC_DF_WIN     [[function_constant(FC_RING_WINDOW)]]; // sliding_window ring capacity
 constant uint FC_DF_NTGT    [[function_constant(FC_DF_TARGETS)]];  // target capture count
+constant uint FC_DF_QS_RAW  [[function_constant(FC_QUANT_SCHEME)]];
+constant bool HAS_FC_DF_QS  = is_function_constant_defined(FC_DF_QS_RAW);
+constant uint FC_DF_QS      = HAS_FC_DF_QS ? FC_DF_QS_RAW : 0u;
+constant uint FC_DF_QS0     = qscheme_lane(FC_DF_QS, 0u);
 
 // ============================================================================
 // ABI Parameter Structs (match src/models/dflash.mm, qwen4.mm, qwen38.mm)
@@ -188,7 +193,7 @@ inline void df_warp_bitonic_merge32_desc(thread float& v, thread uint& id, uint 
     df_bitonic_cas(v, id, lane, 2u, true); df_bitonic_cas(v, id, lane, 1u, true);
 }
 
-// Reusable 8-row Q4_AFFINE_G64 MMA K-loop (TN tiles of 8 weight rows vs up to 8 X rows).
+// Reusable 8-row Q4/dynamic-scheme MMA K-loop (TN tiles of 8 weight rows vs up to 8 X rows).
 template <uint TN>
 inline void df_q4_kloop(
     const device uchar* W, const device uchar* S, const device uchar* B,
@@ -196,19 +201,24 @@ inline void df_q4_kloop(
     bool m0ok, bool m1ok, bool aligned,
     uint KIN, uint sg, uint b, uint sb, uint se,
     thread const uint (&orig_n)[TN],
-    thread float (&ct)[TN][2]
+    thread float (&ct)[TN][2],
+    uint qscheme = 0u
 ) {
     const uint KW = KIN >> 3;
     const uint KG = KIN >> 6;
+    const ulong rb = qscheme_row_bytes(KIN, qscheme);
+    const ulong sb_row = ulong(qscheme_groups(KIN, qscheme)) * 2ul;
     for (uint g = sg; g < KG; g += 8u) {
         uint2 wqs[TN];
         float scs[TN], bis[TN];
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < TN; ++t) {
-            const uint n = orig_n[t];
-            wqs[t] = tfc_ld_u32x2(W, (ulong)n * KW + 8u * g + 2u * b, aligned);
-            scs[t] = bf16_to_f32(df_ld_u16_opt(S, (ulong)n * KG + g, aligned));
-            bis[t] = bf16_to_f32(df_ld_u16_opt(B, (ulong)n * KG + g, aligned));
+        if (qscheme_is_q4_g64(qscheme)) {
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < TN; ++t) {
+                const uint n = orig_n[t];
+                wqs[t] = tfc_ld_u32x2(W, (ulong)n * KW + 8u * g + 2u * b, aligned);
+                scs[t] = bf16_to_f32(df_ld_u16_opt(S, (ulong)n * KG + g, aligned));
+                bis[t] = bf16_to_f32(df_ld_u16_opt(B, (ulong)n * KG + g, aligned));
+            }
         }
         const uint kx = 64u * g + 16u * sb + 4u * se;
         const half4 a0 = m0ok ? *(const device half4*)(xr0 + kx)      : half4(0.0h);
@@ -233,26 +243,36 @@ inline void df_q4_kloop(
         Bm[6].thread_elements()[0] = a1.z; Bm[6].thread_elements()[1] = c1.z;
         Bm[7].thread_elements()[0] = a1.w; Bm[7].thread_elements()[1] = c1.w;
 
-        #pragma clang loop unroll(full)
-        for (uint t = 0u; t < TN; ++t) {
-            const uint2 wq = wqs[t];
-            const float sc = scs[t];
-            const float bi = bis[t] - 1024.0f * sc;
-            simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        if (qscheme_is_q4_g64(qscheme)) {
             #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 2u; ++i) {
-                const uint wv = (i == 0u) ? wq.x : wq.y;
+            for (uint t = 0u; t < TN; ++t) {
+                const uint2 wq = wqs[t];
+                const float sc = scs[t];
+                const float bi = bis[t] - 1024.0f * sc;
+                simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 #pragma clang loop unroll(full)
-                for (uint tt = 0u; tt < 4u; ++tt) {
-                    simdgroup_half8x8 A;
-                    const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
-                    A.thread_elements()[0] = hv.x;
-                    A.thread_elements()[1] = hv.y;
-                    simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
+                for (uint i = 0u; i < 2u; ++i) {
+                    const uint wv = (i == 0u) ? wq.x : wq.y;
+                    #pragma clang loop unroll(full)
+                    for (uint tt = 0u; tt < 4u; ++tt) {
+                        simdgroup_half8x8 A;
+                        const half2 hv = as_type<half2>(((wv >> (4u * tt)) & 0x000F000Fu) | 0x64006400u);
+                        A.thread_elements()[0] = hv.x;
+                        A.thread_elements()[1] = hv.y;
+                        simdgroup_multiply_accumulate(C, A, Bm[4u * i + tt], C);
+                    }
                 }
+                ct[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, ct[t][0]));
+                ct[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, ct[t][1]));
             }
-            ct[t][0] = fma(sc, C.thread_elements()[0], fma(bi, s0, ct[t][0]));
-            ct[t][1] = fma(sc, C.thread_elements()[1], fma(bi, s1, ct[t][1]));
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < TN; ++t) {
+                const uint n = orig_n[t];
+                tfc_mma64_scheme_m8(
+                    W + ulong(n) * rb, S + ulong(n) * sb_row, B + ulong(n) * sb_row,
+                    g, b, qscheme, aligned, Bm, s0, s1, ct[t][0], ct[t][1]);
+            }
         }
     }
 }
@@ -997,7 +1017,7 @@ kernel void dflash_lmhead_q4_f16x(
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < 4u; ++t) { ct[t][0] = 0.0f; ct[t][1] = 0.0f; }
 
-    df_q4_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct);
+    df_q4_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct, FC_DF_QS0);
 
     threadgroup float red[8][4][8][9];
     #pragma clang loop unroll(full)
@@ -1068,7 +1088,7 @@ kernel void dflash_lmhead_q4_topk16_p1(
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < 4u; ++t) { ct[t][0] = 0.0f; ct[t][1] = 0.0f; }
 
-        df_q4_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct);
+        df_q4_kloop<4u>(W, S, B, xr0, xr1, m0ok, m1ok, al, KIN, sg, b, sb, se, orig_n, ct, FC_DF_QS0);
 
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < 4u; ++t) { red[sg][t][fm][fn] = ct[t][0]; red[sg][t][fm][fn + 1u] = ct[t][1]; }

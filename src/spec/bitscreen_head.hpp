@@ -81,6 +81,7 @@ public:
         bool     need_topk   = false; // compile tfc_df_bs_topk for encode_topk()
         bool     shared_rescore_out = false; // allocate y & cnt shared (for host draft_conf() readback)
         uint32_t p_mask      = 0u;    // bit (p-1) set to compile score PSO for batch size p; 0 = compile 1..max_batch_p
+        uint32_t lm_qscheme  = 0u;    // 0 == Q4_G64; packed FC_QUANT_SCHEME lane 0 for dynamic lm_head
     };
 
     void init(MetalContext& ctx,

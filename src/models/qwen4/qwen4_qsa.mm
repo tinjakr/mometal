@@ -77,18 +77,28 @@ void validate_qsa_dims(const QsaDims& d) {
         throw std::runtime_error("qwen4 QSA: QSA flat attention supports 16-bit KV only");
 }
 
-// Rows lo..lo+n of a Q4 weight as a weight of its own.
+// Rows lo..lo+n of a quantized (or unquantized) weight as a weight of its own.
 Q4W q4_rows(const Q4W& w, uint32_t lo, uint32_t n) {
     Q4W r = w;
-    const size_t wrow = size_t(w.in) / 2u, srow = size_t(w.in) / 64u * 2u;
-    for (auto [t, rb] : {std::pair<mi::TensorView*, size_t>{&r.w, wrow}, {&r.s, srow}, {&r.b, srow}}) {
-        t->offset += size_t(lo) * rb;
-        if (t->host_ptr != nullptr) t->host_ptr += size_t(lo) * rb;
-        t->nbytes = size_t(n) * rb;
-        t->shape[0] = n;
+    const size_t wrow = w.qspec.row_bytes(w.in);
+    r.w.offset += size_t(lo) * wrow;
+    if (r.w.host_ptr != nullptr) r.w.host_ptr += size_t(lo) * wrow;
+    r.w.nbytes = size_t(n) * wrow;
+    r.w.shape[0] = n;
+    if (w.qspec.is_unquantized()) {
+        r.s = r.w;
+        r.b = r.w;
+    } else {
+        const size_t srow = w.qspec.scale_row_bytes(w.in);
+        for (mi::TensorView* t : {&r.s, &r.b}) {
+            t->offset += size_t(lo) * srow;
+            if (t->host_ptr != nullptr) t->host_ptr += size_t(lo) * srow;
+            t->nbytes = size_t(n) * srow;
+            t->shape[0] = n;
+        }
     }
     r.out = n;
-    if (w.tile.valid() && (lo & 31u) == 0u && (n & 31u) == 0u) {
+    if (w.is_q4_g64() && w.tile.valid() && (lo & 31u) == 0u && (n & 31u) == 0u) {
         const size_t slab_bytes = static_cast<size_t>(w.in / 64u) * 4u * 288u;
         r.tile.offset += static_cast<size_t>(lo / 32u) * slab_bytes;
         if (r.tile.host_ptr != nullptr) r.tile.host_ptr += static_cast<size_t>(lo / 32u) * slab_bytes;
@@ -101,9 +111,10 @@ Q4W q4_rows(const Q4W& w, uint32_t lo, uint32_t n) {
 
 }  // namespace
 
-QsaWeights load_qsa(const mi::SafetensorsStore& st, const std::string& prefix, const QsaDims& d) {
+QsaWeights load_qsa(const mi::SafetensorsStore& st, const std::string& prefix, const QsaDims& d,
+                    const mi::QuantConfigMap* qcfg) {
     QsaWeights w;
-    w.proj = load_q4w(st, prefix + ".index_qk_proj");
+    w.proj = load_q4w(st, prefix + ".index_qk_proj", qcfg, d.D);
     w.q_ln = st.get(prefix + ".q_layernorm.weight");
     w.k_ln = st.get(prefix + ".k_layernorm.weight");
     if (w.proj.experts != 0 || w.proj.out != (d.IH + 1u) * d.ID || w.proj.in != d.D)
