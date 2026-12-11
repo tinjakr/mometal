@@ -77,7 +77,11 @@ std::unique_ptr<Model> RuntimeContext::load_model(const ModelLoadConfig& cfg) {
         }
         const int q4_kv_bits = cfg.kv_bits_explicit ? cfg.kv_bits : 8;
         Qwen4AneConfig acfg;
+#ifdef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
+        const bool models_off = true;
+#else
         const bool models_off = (cfg.ane_dir == "off" || cfg.ane_dir == "none");
+#endif
         if (cfg.ane_share_explicit && cfg.ane_share_layers > 0) {
             std::fprintf(stderr,
                          "[mometal] Note: Qwen4 has no single-copy --ane-share; it uses the separate-copy CoreML path "

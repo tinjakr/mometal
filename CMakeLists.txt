@@ -108,6 +108,10 @@ target_compile_definitions(mometal_runtime PUBLIC
 )
 
 option(MOMETAL_ENABLE_LTO "Enable ThinLTO in Release builds (AppleClang)" ON)
+option(MOMETAL_PUBLIC_FRAMEWORKS_ONLY "Exclude all Apple PrivateFrameworks dlopen calls (Mac App Store safe)" OFF)
+if(MOMETAL_PUBLIC_FRAMEWORKS_ONLY)
+    target_compile_definitions(mometal_host PUBLIC MOMETAL_PUBLIC_FRAMEWORKS_ONLY=1)
+endif()
 
 # Optimization, warnings and ARC shared by every target in this file.
 function(mometal_target_defaults TARGET)

@@ -10,7 +10,9 @@
 #include <string>
 #include <sys/sysctl.h>
 
+#ifndef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
 extern "C" int csr_get_active_config(uint32_t* config) __attribute__((weak_import));
+#endif
 
 namespace mi {
 
@@ -72,6 +74,11 @@ inline AneHostPolicy probe_ane_host_policy() noexcept {
     }
 
     pol.simulate_sip = ane_env_is_one("MOMETAL_SIMULATE_SIP");
+#ifdef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
+    pol.sip_fs_enabled = true;
+    pol.allow_ane_share = false;
+    pol.prefer_ane_mlp  = false;
+#else
     if (pol.simulate_sip) {
         pol.sip_fs_enabled = true;
     } else if (csr_get_active_config != nullptr) {
@@ -85,6 +92,7 @@ inline AneHostPolicy probe_ane_host_policy() noexcept {
     // Weight sharing reads compiled ANE cache blobs and requires SIP unrestricted FS or explicit path override.
     pol.allow_ane_share = !pol.sip_fs_enabled && (pol.total_ram_gib >= 24u);
     pol.prefer_ane_mlp  = (pol.total_ram_gib >= 24u);
+#endif
     return pol;
 }
 
