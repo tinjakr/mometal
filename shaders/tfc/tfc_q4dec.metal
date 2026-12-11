@@ -29,6 +29,7 @@ constant uint kQ4dGdnHk       [[function_constant(FC_GDN_HK)]];
 constant uint kQ4dGdnHv       [[function_constant(FC_GDN_HV)]];
 constant bool kQ4dGateSigmoid [[function_constant(FC_GATE_SIGMOID)]];
 constant bool kQ4dAligned16   [[function_constant(FC_ALIGNED16)]];
+constant bool kQ4dMrope       [[function_constant(FC_M_ROPE)]];
 
 struct TfcQ4dQmmParams { uint M; uint N; uint K; uint add_residual; };
 
@@ -45,8 +46,11 @@ struct TfcQ4dGdnCoreRt {
 };
 
 struct TfcQ4dAttnPrepRt {
-    uint M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q, pad;
+    uint M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q;
+    int  rope_offset;
     float rope_theta, eps;
+    int  partial_pos3d[3];
+    uint has_partial_pos3d;
 };
 
 struct TfcQ4dKvCopyPageParams { uint src_entry; uint dst_entry; uint num_tokens; uint copy_bkeys; };
@@ -64,7 +68,8 @@ inline ushort q4d_ld_u16(const device uchar* base, ulong idx) {
     return tfc_ld_u16(base, idx);
 }
 
-inline void q4d_rope_regs(thread float (&v)[8], uint rotary_dim, float rope_theta, int pos_val, uint lane) {
+inline void q4d_rope_regs(thread float (&v)[8], uint rotary_dim, float rope_theta, int pos_val, int3 pos3d_val,
+                          bool use_mrope, uint lane) {
     const uint rot = min(rotary_dim, 256u) & ~1u;
     const uint half_rot = rot >> 1u;
     if (half_rot == 0u) return;
@@ -74,15 +79,19 @@ inline void q4d_rope_regs(thread float (&v)[8], uint rotary_dim, float rope_thet
     for (uint b = 0u; b < hr_blocks; ++b) {
         const uint j = b * 32u + lane;
         const float freq = exp2(neg_log2_theta * (float(j) * inv_rot));
+        const uint axis = j % 3u;
+        const float pos_f = use_mrope ? float(axis == 0u ? pos3d_val.x : (axis == 1u ? pos3d_val.y : pos3d_val.z))
+                                      : float(pos_val);
         float c;
-        const float s = sincos(float(pos_val) * freq, c);
+        const float s = sincos(pos_f * freq, c);
         const float x0 = v[b], x1 = v[b + hr_blocks];
         v[b]             = fma(x0, c, -x1 * s);
         v[b + hr_blocks] = fma(x1, c,  x0 * s);
     }
 }
 
-inline void q4d_qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta, uint pos, uint lane) {
+inline void q4d_qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta, int pos_val, int3 pos3d_val,
+                         bool use_mrope, uint lane) {
     const uint rot = min(rotary_dim, 128u) & ~1u;
     const uint half_rot = rot >> 1u;
     if (half_rot == 0u) return;
@@ -92,8 +101,11 @@ inline void q4d_qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta
     for (uint b = 0u; b < hr_blocks; ++b) {
         const uint j = b * 32u + lane;
         const float freq = exp2(neg_log2_theta * (float(j) * inv_rot));
+        const uint axis = j % 3u;
+        const float pos_f = use_mrope ? float(axis == 0u ? pos3d_val.x : (axis == 1u ? pos3d_val.y : pos3d_val.z))
+                                      : float(pos_val);
         float c;
-        const float sn = sincos(float(pos) * freq, c);
+        const float sn = sincos(pos_f * freq, c);
         const float x0 = v[b], x1 = v[b + hr_blocks];
         v[b]             = fma(x0, c, -x1 * sn);
         v[b + hr_blocks] = fma(x1, c,  x0 * sn);
@@ -1077,6 +1089,7 @@ inline void q4d_attn_prep_body(
     constant TfcQ4KvSlabTableRW* slabs, const device uint* phys_pt,
     const device float* qsa_proj, const device ushort* qsa_q_ln, const device ushort* qsa_k_ln,
     device BkT* qsa_q_out, device float* qsa_ring, device BkT* qsa_bkeys,
+    const device int* pos3d,
     constant TfcQ4dAttnPrepRt& p, uint2 tgid, uint lane)
 {
     constexpr uint D = 256u, ID = 128u;
@@ -1084,6 +1097,12 @@ inline void q4d_attn_prep_body(
     const uint g = tgid.x, t = tgid.y;
     if (t >= p.M) return;
     const uint tok = p.pos + t;
+    const int tok_rope = int(tok) + p.rope_offset;
+    int3 t_pos3d = int3(0);
+    if (kQ4dMrope) {
+        const device int* pr = pos3d + ulong(t) * 3ul;
+        t_pos3d = int3(pr[0], pr[1], pr[2]);
+    }
 
     if (g < HQ) {
         const device float* src = q_proj + ((ulong)t * HQ + g) * (2u * D);
@@ -1099,7 +1118,7 @@ inline void q4d_attn_prep_body(
         }
         const float inv_rms = rsqrt(simd_sum(sq) / float(D) + p.eps);
         for (uint i = 0u; i < 8u; ++i) v[i] = v[i] * inv_rms * tfc_bf16f(q_norm[i * 32u + lane]);
-        q4d_rope_regs(v, p.rotary_dim, p.rope_theta, int(tok), lane);
+        q4d_rope_regs(v, p.rotary_dim, p.rope_theta, tok_rope, t_pos3d, kQ4dMrope, lane);
         device float* qdst = q_out + ((ulong)t * HQ + g) * D;
         for (uint i = 0u; i < 8u; ++i) qdst[i * 32u + lane] = v[i];
         return;
@@ -1119,7 +1138,7 @@ inline void q4d_attn_prep_body(
         }
         const float inv_rms = rsqrt(simd_sum(sq) / float(D) + p.eps);
         for (uint i = 0u; i < 8u; ++i) kv[i] = kv[i] * inv_rms * tfc_bf16f(k_norm[i * 32u + lane]);
-        q4d_rope_regs(kv, p.rotary_dim, p.rope_theta, int(tok), lane);
+        q4d_rope_regs(kv, p.rotary_dim, p.rope_theta, tok_rope, t_pos3d, kQ4dMrope, lane);
 
         if (!PAGED) {
             const ulong row = (ulong)tok * HKV + h;
@@ -1177,7 +1196,7 @@ inline void q4d_attn_prep_body(
         for (uint i = 0u; i < 4u; ++i) { v[i] = src[i * 32u + lane]; sq = fma(v[i], v[i], sq); }
         const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
         for (uint i = 0u; i < 4u; ++i) v[i] = v[i] * inv_rms * tfc_bf16f(qsa_q_ln[i * 32u + lane]);
-        q4d_qsa_rope(v, p.rotary_dim, p.rope_theta, tok, lane);
+        q4d_qsa_rope(v, p.rotary_dim, p.rope_theta, tok_rope, t_pos3d, kQ4dMrope, lane);
         device BkT* dst = qsa_q_out + ((ulong)t * IH + qh) * ID;
         for (uint i = 0u; i < 4u; ++i) q4d_store_bk_elem(dst, i * 32u + lane, v[i]);
         return;
@@ -1201,7 +1220,20 @@ inline void q4d_attn_prep_body(
     }
     const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
     for (uint i = 0u; i < 4u; ++i) v[i] = v[i] * inv_rms * tfc_bf16f(qsa_k_ln[i * 32u + lane]);
-    q4d_qsa_rope(v, p.rotary_dim, p.rope_theta, first, lane);
+    int3 k_pos3d = int3(0);
+    bool k_use_mrope = kQ4dMrope;
+    if (kQ4dMrope) {
+        if (first >= p.pos) {
+            const device int* pr = pos3d + ulong(first - p.pos) * 3ul;
+            k_pos3d = int3(pr[0], pr[1], pr[2]);
+        } else {
+            k_pos3d = int3(p.partial_pos3d[0], p.partial_pos3d[1], p.partial_pos3d[2]);
+        }
+    } else if (first < p.pos && p.has_partial_pos3d != 0u) {
+        k_pos3d = int3(p.partial_pos3d[0], p.partial_pos3d[1], p.partial_pos3d[2]);
+        k_use_mrope = true;
+    }
+    q4d_qsa_rope(v, p.rotary_dim, p.rope_theta, int(first) + p.rope_offset, k_pos3d, k_use_mrope, lane);
 
     device BkT* bdst;
     if (PAGED) {
@@ -1225,10 +1257,12 @@ kernel void tfc_q4d_attn_prep_flat_impl(
     const device float* qsa_proj [[buffer(9)]], const device ushort* qsa_q_ln [[buffer(10)]], const device ushort* qsa_k_ln [[buffer(11)]],
     device BkT* qsa_q_out [[buffer(12)]], device float* qsa_ring [[buffer(13)]], device BkT* qsa_bkeys [[buffer(14)]],
     constant TfcQ4dAttnPrepRt& p [[buffer(15)]],
+    const device int* pos3d [[buffer(16), function_constant(kQ4dMrope)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
 {
     q4d_attn_prep_body<BkT, false>(q_proj, k_proj, v_proj, q_norm, k_norm, q_out, gate_out, k_cache, v_cache,
-                                   nullptr, nullptr, qsa_proj, qsa_q_ln, qsa_k_ln, qsa_q_out, qsa_ring, qsa_bkeys, p, tgid, lane);
+                                   nullptr, nullptr, qsa_proj, qsa_q_ln, qsa_k_ln, qsa_q_out, qsa_ring, qsa_bkeys,
+                                   kQ4dMrope ? pos3d : nullptr, p, tgid, lane);
 }
 
 template <typename BkT>
@@ -1240,16 +1274,18 @@ kernel void tfc_q4d_attn_prep_paged_impl(
     const device float* qsa_proj [[buffer(9)]], const device ushort* qsa_q_ln [[buffer(10)]], const device ushort* qsa_k_ln [[buffer(11)]],
     device BkT* qsa_q_out [[buffer(12)]], device float* qsa_ring [[buffer(13)]], device BkT* qsa_bkeys [[buffer(14)]],
     constant TfcQ4dAttnPrepRt& p [[buffer(15)]],
+    const device int* pos3d [[buffer(16), function_constant(kQ4dMrope)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
 {
     q4d_attn_prep_body<BkT, true>(q_proj, k_proj, v_proj, q_norm, k_norm, q_out, gate_out, nullptr, nullptr,
-                                  &slabs, phys_pt, qsa_proj, qsa_q_ln, qsa_k_ln, qsa_q_out, qsa_ring, qsa_bkeys, p, tgid, lane);
+                                  &slabs, phys_pt, qsa_proj, qsa_q_ln, qsa_k_ln, qsa_q_out, qsa_ring, qsa_bkeys,
+                                  kQ4dMrope ? pos3d : nullptr, p, tgid, lane);
 }
 
-template [[host_name("tfc_q4d_attn_prep_flat_f32")]]  kernel void tfc_q4d_attn_prep_flat_impl<float>(const device float*, const device float*, const device float*, const device ushort*, const device ushort*, device float*, device float*, device half*, device half*, const device float*, const device ushort*, const device ushort*, device float*, device float*, device float*, constant TfcQ4dAttnPrepRt&, uint2, uint);
-template [[host_name("tfc_q4d_attn_prep_flat_f16")]]  kernel void tfc_q4d_attn_prep_flat_impl<half>(const device float*, const device float*, const device float*, const device ushort*, const device ushort*, device float*, device float*, device half*, device half*, const device float*, const device ushort*, const device ushort*, device half*, device float*, device half*, constant TfcQ4dAttnPrepRt&, uint2, uint);
-template [[host_name("tfc_q4d_attn_prep_paged_f32")]] kernel void tfc_q4d_attn_prep_paged_impl<float>(const device float*, const device float*, const device float*, const device ushort*, const device ushort*, device float*, device float*, constant TfcQ4KvSlabTableRW&, const device uint*, const device float*, const device ushort*, const device ushort*, device float*, device float*, device float*, constant TfcQ4dAttnPrepRt&, uint2, uint);
-template [[host_name("tfc_q4d_attn_prep_paged_f16")]] kernel void tfc_q4d_attn_prep_paged_impl<half>(const device float*, const device float*, const device float*, const device ushort*, const device ushort*, device float*, device float*, constant TfcQ4KvSlabTableRW&, const device uint*, const device float*, const device ushort*, const device ushort*, device half*, device float*, device half*, constant TfcQ4dAttnPrepRt&, uint2, uint);
+template [[host_name("tfc_q4d_attn_prep_flat_f32")]]  kernel void tfc_q4d_attn_prep_flat_impl<float>(const device float*, const device float*, const device float*, const device ushort*, const device ushort*, device float*, device float*, device half*, device half*, const device float*, const device ushort*, const device ushort*, device float*, device float*, device float*, constant TfcQ4dAttnPrepRt&, const device int*, uint2, uint);
+template [[host_name("tfc_q4d_attn_prep_flat_f16")]]  kernel void tfc_q4d_attn_prep_flat_impl<half>(const device float*, const device float*, const device float*, const device ushort*, const device ushort*, device float*, device float*, device half*, device half*, const device float*, const device ushort*, const device ushort*, device half*, device float*, device half*, constant TfcQ4dAttnPrepRt&, const device int*, uint2, uint);
+template [[host_name("tfc_q4d_attn_prep_paged_f32")]] kernel void tfc_q4d_attn_prep_paged_impl<float>(const device float*, const device float*, const device float*, const device ushort*, const device ushort*, device float*, device float*, constant TfcQ4KvSlabTableRW&, const device uint*, const device float*, const device ushort*, const device ushort*, device float*, device float*, device float*, constant TfcQ4dAttnPrepRt&, const device int*, uint2, uint);
+template [[host_name("tfc_q4d_attn_prep_paged_f16")]] kernel void tfc_q4d_attn_prep_paged_impl<half>(const device float*, const device float*, const device float*, const device ushort*, const device ushort*, device float*, device float*, constant TfcQ4KvSlabTableRW&, const device uint*, const device float*, const device ushort*, const device ushort*, device half*, device float*, device half*, constant TfcQ4dAttnPrepRt&, const device int*, uint2, uint);
 
 kernel void tfc_q4d_kv_copy_page(
     constant TfcQ4KvSlabTableRW& slabs [[buffer(0)]], constant TfcQ4dKvCopyPageParams& p [[buffer(1)]],

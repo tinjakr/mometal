@@ -27,6 +27,10 @@ void Qwen4Model::Impl::reset_state() {
         if (mtp_pool.total_token_capacity() > 8192u) trim_empty_kv_slabs(1u, /*is_mtp=*/true);
     }
     pos = 0;
+    rope_delta = 0;
+    active_image_hashes.clear();
+    active_img_sig = 0;
+    std::memset(pos3d_ring, 0, sizeof(pos3d_ring));
     suffix.clear_session();
     token_history.clear();
     suffix_cursor = -1;
@@ -73,8 +77,27 @@ bool Qwen4Model::rewind_to(int target_pos) {
     }
     if (static_cast<int>(I.token_history.size()) < target_pos) return false;
     std::vector<int> prefix(I.token_history.begin(), I.token_history.begin() + target_pos);
+    std::vector<uint64_t> prefix_imgs;
+    if (!I.active_image_hashes.empty() && has_vision()) {
+        const int img_tok = I.image_token_id;
+        if (target_pos > 0 && target_pos < static_cast<int>(I.token_history.size()) &&
+            I.token_history[static_cast<size_t>(target_pos - 1)] == img_tok &&
+            I.token_history[static_cast<size_t>(target_pos)] == img_tok) {
+            return false; // rewind target lands inside an image_pad span
+        }
+        size_t img_count = 0;
+        for (int k = 0; k < target_pos; ++k) {
+            if (prefix[static_cast<size_t>(k)] == img_tok &&
+                (k == 0 || prefix[static_cast<size_t>(k - 1)] != img_tok)) {
+                ++img_count;
+            }
+        }
+        if (img_count > I.active_image_hashes.size()) return false;
+        prefix_imgs.assign(I.active_image_hashes.begin(),
+                           I.active_image_hashes.begin() + static_cast<ptrdiff_t>(img_count));
+    }
     std::vector<int> restored;
-    const int got = restore_best_ram_snapshot(prefix, restored);
+    const int got = restore_best_ram_snapshot(prefix, restored, prefix_imgs);
     return got == target_pos;
 }
 
@@ -448,6 +471,12 @@ struct Q4DiskStateMeta {
 };
 static_assert(sizeof(Q4DiskStateMeta) == 72, "Q4DiskStateMeta size");
 
+struct Q4DiskPos3dTail {
+    int32_t partial_pos3d[3];
+    uint32_t has_partial_pos3d;
+};
+static_assert(sizeof(Q4DiskPos3dTail) == 16, "Q4DiskPos3dTail size");
+
 }  // namespace
 
 bool Qwen4Model::has_pending_save() const { return impl_->save_in_flight.load(std::memory_order_acquire); }
@@ -457,7 +486,6 @@ bool Qwen4Model::was_prefill_cancelled() const { return impl_->prefill_cancelled
 
 bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::vector<uint64_t>& image_hashes, int pin_priority) {
     Impl& I = *impl_;
-    if (!image_hashes.empty()) return false;
     I.flush_pending_commit();
     I.flush_df_pending_commit();
     if (I.pos <= 0 || static_cast<int>(tokens.size()) != I.pos) return false;
@@ -486,7 +514,8 @@ bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::ve
     for (auto& s : I.ram_snapshots) {
         if (!s.valid) continue;
         if (!mi::state_bank::poll_capture_cb(s.save_cb, [&]() { invalidate_slot(s); })) continue;
-        if (s.position == I.pos && s.tokens == tokens) {
+        if (s.position == I.pos && s.rope_delta == I.rope_delta &&
+            s.tokens == tokens && s.image_hashes == image_hashes) {
             s.pin_priority = std::max(s.pin_priority, pin_priority);
             s.last_used_seq = ++I.ram_snap_seq;
             return true;
@@ -561,7 +590,11 @@ bool Qwen4Model::save_ram_snapshot(const std::vector<int>& tokens, const std::ve
         slot.ple_valid[j] = v ? 1u : 0u;
     }
     slot.tokens = tokens;
+    slot.image_hashes = image_hashes;
+    slot.img_sig = I.active_img_sig;
     slot.position = I.pos;
+    slot.rope_delta = I.rope_delta;
+    std::memcpy(slot.pos3d_ring, I.pos3d_ring, sizeof(I.pos3d_ring));
     slot.mtp_on = I.mtp.on;
     slot.mtp_pend = I.mtp.pend;
     slot.mtp_guess = I.mtp.guess;
@@ -585,7 +618,7 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
                                           std::vector<uint64_t>* out_image_hashes) {
     Impl& I = *impl_;
     if (out_image_hashes) out_image_hashes->clear();
-    if (!target_image_hashes.empty() || target_tokens.size() <= 1u || I.ram_snapshots.empty()) return 0;
+    if (target_tokens.size() <= 1u || I.ram_snapshots.empty()) return 0;
     I.service_snapshot_pressure_and_volatility();
 
     auto invalidate_slot = [&I](Impl::RamSnapshot& s) {
@@ -605,7 +638,13 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
         if (s.tokens.size() != static_cast<size_t>(s.position)) continue;
         const size_t need_pages = (static_cast<size_t>(s.position) + RadixKvPool::PAGE_TOK - 1u) >> RadixKvPool::PAGE_SHIFT;
         if (!I.kv.empty() && s.page_slots.size() < need_pages) continue;
+        if (s.image_hashes.size() > target_image_hashes.size()) continue;
+        if (!std::equal(s.image_hashes.begin(), s.image_hashes.end(), target_image_hashes.begin())) continue;
         if (!std::equal(s.tokens.begin(), s.tokens.end(), target_tokens.begin())) continue;
+        if ((!target_image_hashes.empty() || !s.image_hashes.empty()) &&
+            !mi::state_bank::prefix_image_spans_match(target_tokens, s.position, I.image_token_id, s.image_hashes.size())) {
+            continue;
+        }
         cands.push_back(i);
     }
     if (cands.empty()) return 0;
@@ -696,6 +735,11 @@ int Qwen4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
     }
 
     I.pos = best.position;
+    I.rope_delta = best.rope_delta;
+    I.active_image_hashes = best.image_hashes;
+    I.active_img_sig = best.img_sig;
+    std::memcpy(I.pos3d_ring, best.pos3d_ring, sizeof(I.pos3d_ring));
+    if (out_image_hashes) *out_image_hashes = best.image_hashes;
     if (I.df.on) {
         I.df.pending_commit = 0;
         if (best.df_on) {
@@ -760,7 +804,6 @@ void Qwen4Model::keep_warm() {
 bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<int>& tokens,
                                     const std::vector<uint64_t>& image_hashes) {
     Impl& I = *impl_;
-    if (!image_hashes.empty()) return false;
     I.flush_pending_commit();
     I.flush_df_pending_commit();
     if (I.pos <= 0 || static_cast<int>(tokens.size()) != I.pos) return false;
@@ -770,6 +813,12 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
     const uint32_t mtp_pos = I.mtp.on ? ((I.mtp.pend == 2) ? u_pos : (u_pos > 0 ? u_pos - 1u : 0u)) : 0u;
     const uint32_t cr = I.bd.qsa_dims.compress, id_dim = I.bd.qsa_dims.ID;
     const uint32_t ring_tail_rows = I.bd.qsa ? std::min(u_pos, cr) : 0u;
+    const q4m::RopeArgs tail_rope = I.make_rope_args(u_pos, static_cast<int32_t>(I.rope_delta));
+    const bool use_v2 = !image_hashes.empty() || I.rope_delta != 0 || tail_rope.has_partial_pos3d;
+    const Q4DiskPos3dTail pos3d_tail{
+        {tail_rope.partial_pos3d[0], tail_rope.partial_pos3d[1], tail_rope.partial_pos3d[2]},
+        tail_rope.has_partial_pos3d ? 1u : 0u
+    };
     std::vector<std::vector<int64_t>> ple_hists(I.ples.size());
     std::vector<uint8_t> ple_valids(I.ples.size());
     uint32_t ple_hist_len = 0u;
@@ -781,7 +830,8 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
     }
 
     auto align16 = [](size_t v) -> size_t { return (v + 15ull) & ~15ull; };
-    const size_t meta_sz = align16(sizeof(Q4DiskStateMeta));
+    const size_t base_meta_sz = align16(sizeof(Q4DiskStateMeta));
+    const size_t meta_sz = base_meta_sz + (use_v2 ? sizeof(Q4DiskPos3dTail) : 0ull);
     const size_t ple_meta_entry = align16(8ull + size_t(ple_hist_len) * sizeof(int64_t));
     const size_t ple_meta_sz = I.ples.size() * ple_meta_entry;
     std::vector<float> ring_tails;
@@ -822,10 +872,9 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
         hdr.pos = u_pos;
         hdr.reserved = MICACHE_FLAG_ALIGNED16 | (I.mtp.on ? (0x80000000u | (mtp_pos & 0x0FFFFFFFu)) : 0u);
         hdr.state_bytes = total_state;
-        MultimodalCacheMeta meta{0, 0u};
+        MultimodalCacheMeta meta{static_cast<int32_t>(I.rope_delta), static_cast<uint32_t>(image_hashes.size())};
         MicacheV3Ext v3_ext{};
         v3_ext.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
-        static const std::vector<uint64_t> kNoImages;
 
         const uint64_t tmp_seq = I.save_tmp_seq.fetch_add(1ull, std::memory_order_relaxed);
         state_io::MicacheStreamWriter writer;
@@ -833,7 +882,7 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
 
         std::vector<uint8_t> host_prefix(meta_sz + ple_meta_sz + ring_sz, 0u);
         Q4DiskStateMeta dm{};
-        dm.version = 1u;
+        dm.version = use_v2 ? 2u : 1u;
         dm.kv_bits = I.bd.kv_bits;
         dm.bkeys_f16 = I.bd.bkeys_f16 ? 1u : 0u;
         dm.n_gdn = static_cast<uint32_t>(I.gdn.size());
@@ -850,6 +899,7 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
         dm.mtp_n_seen = I.mtp.n_seen;
         dm.mtp_n_high = I.mtp.n_high;
         std::memcpy(host_prefix.data(), &dm, sizeof(dm));
+        if (use_v2) std::memcpy(host_prefix.data() + base_meta_sz, &pos3d_tail, sizeof(pos3d_tail));
         size_t hoff = meta_sz;
         for (size_t j = 0; j < I.ples.size(); ++j) {
             uint32_t v32 = ple_valids[j];
@@ -864,7 +914,7 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
         }
 
         uint64_t v3_ext_off = 0, state_base_off = 0;
-        bool ok = writer.write_v3_prefix(hdr, tokens, meta, kNoImages, v3_ext, v3_ext_off, state_base_off) &&
+        bool ok = writer.write_v3_prefix(hdr, tokens, meta, image_hashes, v3_ext, v3_ext_off, state_base_off) &&
                   writer.pwrite_all(host_prefix.data(), host_prefix.size(), state_base_off);
         if (!ok) return false;
 
@@ -962,7 +1012,7 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
             }
         }
         if (!ok) return false;
-        return writer.finalize_and_rename(hdr, tokens, meta, kNoImages, v3_ext, v3_ext_off, state_base_off, total_state);
+        return writer.finalize_and_rename(hdr, tokens, meta, image_hashes, v3_ext, v3_ext_off, state_base_off, total_state);
     }
 
     @autoreleasepool {
@@ -970,7 +1020,7 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
         uint8_t* sp = static_cast<uint8_t*>([stage contents]);
         std::memset(sp, 0, meta_sz + ple_meta_sz + ring_sz);
         Q4DiskStateMeta dm{};
-        dm.version = 1u;
+        dm.version = use_v2 ? 2u : 1u;
         dm.kv_bits = I.bd.kv_bits;
         dm.bkeys_f16 = I.bd.bkeys_f16 ? 1u : 0u;
         dm.n_gdn = static_cast<uint32_t>(I.gdn.size());
@@ -987,6 +1037,7 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
         dm.mtp_n_seen = I.mtp.n_seen;
         dm.mtp_n_high = I.mtp.n_high;
         std::memcpy(sp, &dm, sizeof(dm));
+        if (use_v2) std::memcpy(sp + base_meta_sz, &pos3d_tail, sizeof(pos3d_tail));
         size_t off = meta_sz;
         for (size_t j = 0; j < I.ples.size(); ++j) {
             uint32_t v32 = ple_valids[j];
@@ -1055,7 +1106,7 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
         hdr.pos = u_pos;
         hdr.reserved = MICACHE_FLAG_ALIGNED16 | (I.mtp.on ? (0x80000000u | (mtp_pos & 0x0FFFFFFFu)) : 0u);
         hdr.state_bytes = total_state;
-        MultimodalCacheMeta meta{0, 0u};
+        MultimodalCacheMeta meta{static_cast<int32_t>(I.rope_delta), static_cast<uint32_t>(image_hashes.size())};
         MicacheV3Ext v3_ext{};
         v3_ext.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
 
@@ -1064,21 +1115,22 @@ bool Qwen4Model::save_state_to_file(const std::string& path, const std::vector<i
         });
         const void* stage_ptr = [stage contents];
         std::vector<int> toks_copy = tokens;
+        std::vector<uint64_t> imgs_copy = image_hashes;
         std::string path_copy = path;
         const uint64_t tmp_seq = I.save_tmp_seq.fetch_add(1ull, std::memory_order_relaxed);
 
         try {
             I.save_in_flight.store(true, std::memory_order_release);
             I.save_thread = std::thread([&I, stage_owner = std::move(stage_owner), stage_ptr, hdr, meta, v3_ext, tmp_seq,
-                                         toks_copy = std::move(toks_copy), path_copy = std::move(path_copy), total_state]() mutable {
+                                         toks_copy = std::move(toks_copy), imgs_copy = std::move(imgs_copy),
+                                         path_copy = std::move(path_copy), total_state]() mutable {
                 struct SaveFlagGuard {
                     std::atomic<bool>& flag;
                     ~SaveFlagGuard() { flag.store(false, std::memory_order_release); }
                 } flag_guard{I.save_in_flight};
 
-                static const std::vector<uint64_t> kNoImages;
                 (void)state_io::write_micache_v3_atomic(
-                    path_copy, tmp_seq, hdr, toks_copy, meta, kNoImages, v3_ext, stage_ptr, total_state, /*log_errors=*/false);
+                    path_copy, tmp_seq, hdr, toks_copy, meta, imgs_copy, v3_ext, stage_ptr, total_state, /*log_errors=*/false);
             });
             return true;
         } catch (...) {
@@ -1097,7 +1149,7 @@ bool Qwen4Model::load_state_from_file(const std::string& path, std::vector<int>&
     state_io::MicacheMmapReader reader;
     state_io::ParsedMicacheFile pf;
     if (!reader.open_and_parse(path, compute_model_hash(I.info), static_cast<uint32_t>(I.ctx_limit),
-                               /*require_v3=*/true, /*allow_images=*/false, /*log_errors=*/false, pf)) {
+                               /*require_v3=*/true, /*allow_images=*/true, /*log_errors=*/false, pf)) {
         return false;
     }
     const uint8_t* base = reader.data();
@@ -1108,8 +1160,8 @@ bool Qwen4Model::load_state_from_file(const std::string& path, std::vector<int>&
     const size_t data_off = pf.data_off;
 
     auto align16 = [](size_t v) -> size_t { return (v + 15ull) & ~15ull; };
-    const size_t meta_sz = align16(sizeof(Q4DiskStateMeta));
-    if (hdr.state_bytes < meta_sz) return false;
+    const size_t base_meta_sz = align16(sizeof(Q4DiskStateMeta));
+    if (hdr.state_bytes < base_meta_sz) return false;
     Q4DiskStateMeta dm{};
     std::memcpy(&dm, base + data_off, sizeof(dm));
     const uint32_t cr = I.bd.qsa_dims.compress, id_dim = I.bd.qsa_dims.ID;
@@ -1121,11 +1173,15 @@ bool Qwen4Model::load_state_from_file(const std::string& path, std::vector<int>&
         I.ples[0]->get_host_state(tmp_h, tmp_v);
         want_ple_hist_len = static_cast<uint32_t>(tmp_h.size());
     }
-    if (dm.version != 1u || dm.kv_bits != I.bd.kv_bits || dm.bkeys_f16 != (I.bd.bkeys_f16 ? 1u : 0u) ||
+    if ((dm.version != 1u && dm.version != 2u) || dm.kv_bits != I.bd.kv_bits || dm.bkeys_f16 != (I.bd.bkeys_f16 ? 1u : 0u) ||
         dm.n_gdn != I.gdn.size() || dm.n_attn != I.kv.size() || dm.n_ple != I.ples.size() ||
         dm.ple_hist_len != want_ple_hist_len ||
         dm.ring_tail_rows != want_tail || (dm.mtp_on != 0u) != I.mtp.on || dm.mtp_pos > hdr.pos)
         return false;
+    const size_t meta_sz = base_meta_sz + (dm.version == 2u ? sizeof(Q4DiskPos3dTail) : 0ull);
+    if (hdr.state_bytes < meta_sz) return false;
+    Q4DiskPos3dTail pos3d_tail{{0, 0, 0}, 0u};
+    if (dm.version == 2u) std::memcpy(&pos3d_tail, base + data_off + base_meta_sz, sizeof(pos3d_tail));
 
     const size_t ple_meta_entry = align16(8ull + size_t(dm.ple_hist_len) * sizeof(int64_t));
     const size_t ple_meta_sz = I.ples.size() * ple_meta_entry;
@@ -1247,10 +1303,28 @@ bool Qwen4Model::load_state_from_file(const std::string& path, std::vector<int>&
 
     out_tokens.resize(hdr.pos);
     std::memcpy(out_tokens.data(), base + sizeof(PrefixCacheHeader), tok_bytes);
-    I.kv_pool.commit_tokens(I.active_kv_pages, 0, out_tokens.data(), static_cast<int>(hdr.pos), 0, 0);
+    out_image_hashes.resize(pf.img_count);
+    if (pf.img_count > 0u) {
+        std::memcpy(out_image_hashes.data(), base + pf.img_off, pf.img_count * sizeof(uint64_t));
+    }
+    I.active_image_hashes = out_image_hashes;
+    I.active_img_sig = out_image_hashes.empty() ? 0ull
+        : (RadixKvPool::hash_image_hashes(out_image_hashes) ? RadixKvPool::hash_image_hashes(out_image_hashes) : 1ull);
+    I.rope_delta = pf.meta.rope_delta;
+    std::memset(I.pos3d_ring, 0, sizeof(I.pos3d_ring));
+    I.record_text_pos3d(0, static_cast<int>(hdr.pos), I.rope_delta);
+    if (dm.version == 2u && pos3d_tail.has_partial_pos3d != 0u && cr > 1u && (hdr.pos % cr) != 0u) {
+        const uint32_t first = hdr.pos - (hdr.pos % cr);
+        const uint32_t slot = first & (Impl::kPos3dRing - 1u);
+        I.pos3d_ring[slot][0] = pos3d_tail.partial_pos3d[0];
+        I.pos3d_ring[slot][1] = pos3d_tail.partial_pos3d[1];
+        I.pos3d_ring[slot][2] = pos3d_tail.partial_pos3d[2];
+    }
+    I.kv_pool.commit_tokens(I.active_kv_pages, 0, out_tokens.data(), static_cast<int>(hdr.pos), I.rope_delta, I.active_img_sig);
     I.sync_page_table_gpu(false);
     if (I.mtp.on) {
-        if (dm.mtp_pos > 0u) I.mtp_pool.commit_tokens(I.mtp_kv_pages, 0, out_tokens.data(), static_cast<int>(dm.mtp_pos), 0, 0);
+        if (dm.mtp_pos > 0u)
+            I.mtp_pool.commit_tokens(I.mtp_kv_pages, 0, out_tokens.data(), static_cast<int>(dm.mtp_pos), I.rope_delta, I.active_img_sig);
         I.sync_page_table_gpu(true);
         I.mtp.pend = static_cast<int>(dm.mtp_pend);
         I.mtp.guess = dm.mtp_guess;

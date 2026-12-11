@@ -972,11 +972,11 @@ bool GenerationRequest::parse(std::string& body) {
         include_usage = req["stream_options"]["include_usage"].as_bool(false);
     }
 
-    int64_t raw_max_tokens = 4096;
+    int64_t raw_max_tokens = 131072;
     if (req.contains("max_tokens") && req["max_tokens"].is_number()) {
-        raw_max_tokens = req["max_tokens"].as_int(4096);
+        raw_max_tokens = req["max_tokens"].as_int(131072);
     } else if (req.contains("max_completion_tokens") && req["max_completion_tokens"].is_number()) {
-        raw_max_tokens = req["max_completion_tokens"].as_int(4096);
+        raw_max_tokens = req["max_completion_tokens"].as_int(131072);
     }
     if (raw_max_tokens < 0) {
         send_api_error(400, "Bad Request", "invalid_request_error", "max_tokens must be >= 0");
@@ -984,10 +984,10 @@ bool GenerationRequest::parse(std::string& body) {
     }
     max_tokens = static_cast<int>(std::min<int64_t>(raw_max_tokens, std::numeric_limits<int>::max()));
 
-    const double raw_temp = req["temperature"].as_double(0.7);
+    const double raw_temp = req["temperature"].as_double(1.0);
     const int64_t raw_top_k = req["top_k"].as_int(20);
     const double raw_top_p = req["top_p"].as_double(0.95);
-    const double raw_pres = req["presence_penalty"].as_double(0.0);
+    const double raw_pres = req["presence_penalty"].as_double(0.4);
     const double raw_rep  = req["repetition_penalty"].as_double(1.0);
     sc.temperature      = static_cast<float>(std::clamp(raw_temp, 0.0, 100.0));
     sc.top_k            = static_cast<int>(std::clamp<int64_t>(raw_top_k, 0, std::numeric_limits<int>::max()));
@@ -1934,6 +1934,54 @@ bool GenerationRequest::run_locked() {
                         int mtp_acc = 0, mtp_dft = 0, pld_hits = 0;
                         auto t_dec0 = std::chrono::steady_clock::now();
 
+                        // Guard against runaway <think> hesitation spirals (e.g. repeating the same 16-token
+                        // hesitation phrase >=4x within the recent 1024-token reasoning window): cleanly
+                        // inject </think>\n\n so the model immediately produces its answer or tool call.
+                        const bool env_disable_think_guard =
+                            (std::getenv("MOMETAL_NO_THINK_LOOP_BREAK") != nullptr &&
+                             std::string(std::getenv("MOMETAL_NO_THINK_LOOP_BREAK")) == "1");
+                        std::vector<int> think_close_seq;
+                        if (is_chat && thinking_enabled && !is_inkling && !env_disable_think_guard) {
+                            std::vector<int> close_ids = st.tok.encode("</think>", /*parse_special=*/true);
+                            if (close_ids.size() == 1) {
+                                think_close_seq.push_back(close_ids[0]);
+                                std::vector<int> nl_ids = st.tok.encode("\n\n", /*parse_special=*/false);
+                                for (int tid : nl_ids) think_close_seq.push_back(tid);
+                            }
+                        }
+                        bool think_loop_break_armed = !think_close_seq.empty();
+                        bool think_loop_detected = false;
+                        std::vector<int> think_toks;
+                        if (think_loop_break_armed) think_toks.reserve(1024);
+
+                        auto check_think_tail_loop = [&](const std::vector<int>& toks) -> bool {
+                            constexpr size_t kMinToks = 256;
+                            constexpr size_t kWin = 1024;
+                            constexpr size_t kPatLen = 16;
+                            constexpr int kNeedHits = 4;
+                            const size_t n = toks.size();
+                            if (n < kMinToks) return false;
+                            const size_t lo = (n > kWin) ? (n - kWin) : 0;
+                            if (n - lo < kPatLen * static_cast<size_t>(kNeedHits)) return false;
+                            const int* pat = toks.data() + (n - kPatLen);
+                            const int p0 = pat[0];
+                            const int p_last = pat[kPatLen - 1];
+                            int hits = 0;
+                            size_t pos = n - kPatLen;
+                            for (;;) {
+                                if (toks[pos] == p0 && toks[pos + kPatLen - 1] == p_last &&
+                                    std::memcmp(toks.data() + pos, pat, kPatLen * sizeof(int)) == 0) {
+                                    if (++hits >= kNeedHits) return true;
+                                    if (pos < lo + (kPatLen / 2)) break;
+                                    pos -= (kPatLen / 2);
+                                } else {
+                                    if (pos == lo) break;
+                                    --pos;
+                                }
+                            }
+                            return false;
+                        };
+
                         auto emit_tok = [&](int tok_id, bool& was_emitted) -> bool {
                             was_emitted = false;
                             if (is_eos(tok_id, st.model.info().eos_token_ids)) {
@@ -1992,6 +2040,18 @@ bool GenerationRequest::run_locked() {
                                 fsm.feed(piece, fsm_events);
                                 dispatch_fsm_events();
                             }
+                            if (think_loop_break_armed) {
+                                if (fsm.state() == mi::text::OutputFsm::State::REASONING) {
+                                    think_toks.push_back(tok_id);
+                                    if (!think_loop_detected && check_think_tail_loop(think_toks)) {
+                                        think_loop_detected = true;
+                                    }
+                                } else {
+                                    think_loop_break_armed = false;
+                                    think_loop_detected = false;
+                                    think_toks.clear();
+                                }
+                            }
                             return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                         };
 
@@ -2026,6 +2086,43 @@ bool GenerationRequest::run_locked() {
                             if (st.model.position() >= st.model.info().max_seq_len) {
                                 finish_reason = "length";
                                 break;
+                            }
+                            if (think_loop_detected && think_loop_break_armed &&
+                                fsm.state() == mi::text::OutputFsm::State::REASONING) {
+                                const size_t think_n = think_toks.size();
+                                think_loop_break_armed = false;
+                                think_loop_detected = false;
+                                think_toks.clear();
+                                const int inject_n = 1 + static_cast<int>(think_close_seq.size());
+                                if (st.model.position() + inject_n <= st.model.info().max_seq_len &&
+                                    gen_count + static_cast<int>(think_close_seq.size()) < eff_max_tokens) {
+                                    std::fprintf(stderr,
+                                                 "[req] thinking repetition loop detected at gen=%d (think=%zu); "
+                                                 "force-closing </think>\n",
+                                                 gen_count, think_n);
+                                    std::vector<int> feed;
+                                    feed.reserve(static_cast<size_t>(inject_n));
+                                    sampler.observe(next_tok);
+                                    st.state_tokens.push_back(next_tok);
+                                    feed.push_back(next_tok);
+                                    for (int ctok : think_close_seq) {
+                                        sampler.observe(ctok);
+                                        bool emitted_c = false;
+                                        keep_going = emit_tok(ctok, emitted_c);
+                                        st.state_tokens.push_back(ctok);
+                                        feed.push_back(ctok);
+                                        if (!keep_going) break;
+                                    }
+                                    int next_argmax = 0;
+                                    const float* lg = st.model.forward(feed.data(), static_cast<int>(feed.size()), &next_argmax);
+                                    if (!keep_going) break;
+                                    next_tok = sampler.is_greedy()
+                                        ? next_argmax
+                                        : sampler.sample(lg, st.model.info().vocab_size);
+                                    bool emitted_after = false;
+                                    keep_going = emit_tok(next_tok, emitted_after);
+                                    continue;
+                                }
                             }
                             sampler.observe(next_tok);
                             const int rem_toks = eff_max_tokens - gen_count;

@@ -296,6 +296,18 @@ Qwen4Model::Qwen4Model(MetalContext& ctx, const std::string& model_dir, int max_
     int32_t text_eos = 248044;
     if (tc["eos_token_id"].is_array() && !tc["eos_token_id"].as_array().empty()) text_eos = static_cast<int32_t>(tc["eos_token_id"][0].as_int(text_eos));
     else if (tc["eos_token_id"].is_number()) text_eos = static_cast<int32_t>(tc["eos_token_id"].as_int(text_eos));
+    I.image_token_id = static_cast<int>(cfg_int(cfg, "image_token_id", 248056));
+    I.vision = QwenVisionTower::create_lazy(ctx, model_dir);
+    if (I.vision && I.vision->ready()) {
+        if (I.vision->out_hidden_size() != static_cast<int>(dm.D)) {
+            std::fprintf(stderr, "[qwen4] Warning: vision out_hidden_size (%d) != text hidden_size (%u); disabling vision\n",
+                         I.vision->out_hidden_size(), dm.D);
+            I.vision.reset();
+        } else {
+            std::fprintf(stderr, "[qwen4] vision: lazy-ready (out_dim=%d, image_token_id=%d)\n",
+                         I.vision->out_hidden_size(), I.image_token_id);
+        }
+    }
 
     I.loop.init(dev, loop_opt, dm, n_layers, model_dir);
     I.load_edit(dev, edit_opt, n_layers);

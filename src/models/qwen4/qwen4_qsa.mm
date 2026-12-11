@@ -30,9 +30,12 @@ namespace {
 struct QsaParams {
     uint32_t M, pos, row0, n_blocks, stride, ring_mask, topk, sel_stride, num_splits, proj_stride, k_off, do_q, rotary_dim;
     float rope_theta, eps, score_div, scale_log2;
-    uint32_t slice, cand_stride, pad2;
+    uint32_t slice, cand_stride;
+    int32_t rope_offset;
+    int32_t partial_pos3d[3];
+    uint32_t has_partial_pos3d;
 };
-static_assert(sizeof(QsaParams) == 80, "QsaParams layout");
+static_assert(sizeof(QsaParams) == 96, "QsaParams layout");
 
 // Raw-key rows per layer: a power of two of at least 1024 and of more than max_rows + compress - 1, so the rows a prep
 // dispatch reads (the partial block before pos) and writes (pos..pos+M-1) never meet.
@@ -114,7 +117,7 @@ QsaWeights load_qsa(const mi::SafetensorsStore& st, const std::string& prefix, c
 struct Qsa::Impl {
     QsaDims d;
     id<MTLDevice> dev = nil;
-    id<MTLComputePipelineState> prep = nil, score2 = nil, score8 = nil, topk = nil, attn = nil, attn32 = nil, topk_part = nil, topk_merge = nil;
+    id<MTLComputePipelineState> prep = nil, prep_mrope = nil, score2 = nil, score8 = nil, topk = nil, attn = nil, attn32 = nil, topk_part = nil, topk_merge = nil;
     id<MTLBuffer> proj = nil, q = nil, sel = nil, cnt = nil, scores = nil, cand_s = nil, cand_i = nil;
     uint32_t sel_stride = 0;
     uint32_t topk_tg = 1024u;
@@ -171,7 +174,12 @@ void Qsa::init(id<MTLDevice> dev, const QsaDims& d) {
         I.prep = qsa_tfc_pipeline(
             dev, lib, d.paged ? "tfc_qsa_prep_paged" : "tfc_qsa_prep_flat",
             {{mi::fc::FC_DIM_N, d.IH}, {mi::fc::FC_DIM_K, d.compress}},
-            {{mi::fc::FC_BKEYS_F16, d.bkeys_f16}},
+            {{mi::fc::FC_BKEYS_F16, d.bkeys_f16}, {mi::fc::FC_M_ROPE, false}},
+            d.paged ? 0x86u : 0x6u);
+        I.prep_mrope = qsa_tfc_pipeline(
+            dev, lib, d.paged ? "tfc_qsa_prep_paged" : "tfc_qsa_prep_flat",
+            {{mi::fc::FC_DIM_N, d.IH}, {mi::fc::FC_DIM_K, d.compress}},
+            {{mi::fc::FC_BKEYS_F16, d.bkeys_f16}, {mi::fc::FC_M_ROPE, true}},
             d.paged ? 0x86u : 0x6u);
         if (nq2 > 0u && (2u * d.IH) % 8u == 0u) {
             I.score2 = qsa_tfc_pipeline(
@@ -251,21 +259,28 @@ bool Qsa::sparse(uint32_t pos, uint32_t M) const {
 }
 
 void Qsa::encode_prep(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, const QsaState& s, uint32_t M, uint32_t pos,
-                      bool with_q, id phys_pt) {
+                      bool with_q, id phys_pt, const RopeArgs& rope) {
     const Impl& I = *impl_;
     if (M == 0 || M > I.d.max_rows) throw std::runtime_error("qwen4 QSA: row count outside 1..max_rows");
     if (!I.d.paged && (uint64_t(pos) + M) / I.d.compress > s.blocks)
         throw std::runtime_error("qwen4 QSA: the block-key buffer is too small");
     QsaParams p = I.params(M, pos);
+    p.rope_offset = rope.rope_offset;
+    p.partial_pos3d[0] = rope.partial_pos3d[0];
+    p.partial_pos3d[1] = rope.partial_pos3d[1];
+    p.partial_pos3d[2] = rope.partial_pos3d[2];
+    p.has_partial_pos3d = rope.has_partial_pos3d ? 1u : 0u;
     if (!with_q) {
         p.do_q = 0u;
         p.proj_stride = I.d.ID;
         p.k_off = 0u;
     }
-    [enc setComputePipelineState:I.prep];
+    const bool use_mrope = (rope.pos3d != nil && I.prep_mrope != nil);
+    [enc setComputePipelineState:(use_mrope ? I.prep_mrope : I.prep)];
     bind_buffers(enc, {I.proj, w.q_ln, w.k_ln, I.q, s.ring, s.bkeys});
     [enc setBytes:&p length:sizeof(p) atIndex:6];
     if (I.d.paged) [enc setBuffer:(id<MTLBuffer>)phys_pt offset:0 atIndex:7];
+    if (use_mrope) [enc setBuffer:(id<MTLBuffer>)rope.pos3d offset:rope.pos3d_off atIndex:(I.d.paged ? 8 : 7)];
     [enc dispatchThreadgroups:MTLSizeMake(I.d.IH + 1u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 

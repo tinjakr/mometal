@@ -16,11 +16,13 @@ constant uint FC_QSA_HKV       [[function_constant(FC_NUM_KV_HEADS)]];
 constant uint FC_QSA_KV_BITS   [[function_constant(FC_KV_BITS)]];
 constant bool FC_QSA_PAGED     [[function_constant(FC_KV_PAGED)]];
 constant bool FC_QSA_BKEYS_F16 [[function_constant(FC_BKEYS_F16)]];
+constant bool FC_QSA_MROPE     [[function_constant(FC_M_ROPE)]];
 
 struct TfcQsaParams {
     uint M; uint pos; uint row0; uint n_blocks; uint stride; uint ring_mask; uint topk; uint sel_stride;
     uint num_splits; uint proj_stride; uint k_off; uint do_q; uint rotary_dim; float rope_theta; float eps;
-    float score_div; float scale_log2; uint slice; uint cand_stride; uint pad2;
+    float score_div; float scale_log2; uint slice; uint cand_stride; int rope_offset;
+    int partial_pos3d[3]; uint has_partial_pos3d;
 };
 
 inline half2 tfc_qsa_clamp_h2(float2 x) { return half2(clamp(x, float2(-65504.0f), float2(65504.0f))); }
@@ -83,7 +85,8 @@ inline uint2 tfc_qsa_threshold(const device float* v, uint n, uint K, threadgrou
     return uint2(prefix, remaining);
 }
 
-inline void tfc_qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta, uint pos, uint lane) {
+inline void tfc_qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta, int pos_val, int3 pos3d_val,
+                         bool use_mrope, uint lane) {
     const uint rot = min(rotary_dim, 128u) & ~1u;
     const uint half_rot = rot >> 1u;
     if (half_rot == 0u) return;
@@ -93,8 +96,11 @@ inline void tfc_qsa_rope(thread float (&v)[4], uint rotary_dim, float rope_theta
     for (uint b = 0u; b < hr_blocks; ++b) {
         const uint j = b * 32u + lane;
         const float freq = exp2(neg_log2_theta * (float(j) * inv_rot));
+        const uint axis = j % 3u;
+        const float pos_f = use_mrope ? float(axis == 0u ? pos3d_val.x : (axis == 1u ? pos3d_val.y : pos3d_val.z))
+                                      : float(pos_val);
         float c;
-        const float sn = sincos(float(pos) * freq, c);
+        const float sn = sincos(pos_f * freq, c);
         const float x0 = v[b], x1 = v[b + hr_blocks];
         v[b]             = fma(x0, c, -x1 * sn);
         v[b + hr_blocks] = fma(x1, c,  x0 * sn);
@@ -111,6 +117,7 @@ inline void tfc_qsa_prep_body(
     device uchar*        q_out_raw,
     device float*        ring,
     device uchar*        bdst_raw,
+    const device int*    pos3d,
     constant TfcQsaParams& p,
     uint2 tgid,
     uint  lane,
@@ -130,7 +137,12 @@ inline void tfc_qsa_prep_body(
         }
         const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
         for (uint i = 0u; i < 4u; ++i) v[i] = v[i] * inv_rms * tfc_bf16f(q_ln[i * 32u + lane]);
-        tfc_qsa_rope(v, p.rotary_dim, p.rope_theta, tok, lane);
+        int3 q_pos3d = int3(0);
+        if (FC_QSA_MROPE) {
+            const device int* pr = pos3d + ulong(t) * 3ul;
+            q_pos3d = int3(pr[0], pr[1], pr[2]);
+        }
+        tfc_qsa_rope(v, p.rotary_dim, p.rope_theta, int(tok) + p.rope_offset, q_pos3d, FC_QSA_MROPE, lane);
         if (FC_QSA_BKEYS_F16) {
             device half* dst = (device half*)q_out_raw + (ulong(t) * IH + h) * ID;
             for (uint i = 0u; i < 4u; ++i) dst[i * 32u + lane] = tfc_clamp_h(v[i]);
@@ -158,7 +170,20 @@ inline void tfc_qsa_prep_body(
     }
     const float inv_rms = rsqrt(simd_sum(sq) / float(ID) + p.eps);
     for (uint i = 0u; i < 4u; ++i) v[i] = v[i] * inv_rms * tfc_bf16f(k_ln[i * 32u + lane]);
-    tfc_qsa_rope(v, p.rotary_dim, p.rope_theta, first, lane);
+    int3 k_pos3d = int3(0);
+    bool k_use_mrope = FC_QSA_MROPE;
+    if (FC_QSA_MROPE) {
+        if (first >= p.pos) {
+            const device int* pr = pos3d + ulong(first - p.pos) * 3ul;
+            k_pos3d = int3(pr[0], pr[1], pr[2]);
+        } else {
+            k_pos3d = int3(p.partial_pos3d[0], p.partial_pos3d[1], p.partial_pos3d[2]);
+        }
+    } else if (first < p.pos && p.has_partial_pos3d != 0u) {
+        k_pos3d = int3(p.partial_pos3d[0], p.partial_pos3d[1], p.partial_pos3d[2]);
+        k_use_mrope = true;
+    }
+    tfc_qsa_rope(v, p.rotary_dim, p.rope_theta, int(first) + p.rope_offset, k_pos3d, k_use_mrope, lane);
     if (FC_QSA_BKEYS_F16) {
         device half* bdst = (device half*)bdst_raw;
         for (uint i = 0u; i < 4u; ++i) bdst[i * 32u + lane] = tfc_clamp_h(v[i]);
@@ -176,6 +201,7 @@ kernel void tfc_qsa_prep_flat(
     device float*        ring      [[buffer(4)]],
     device uchar*        bkeys_raw [[buffer(5)]],
     constant TfcQsaParams& p       [[buffer(6)]],
+    const device int*    pos3d     [[buffer(7), function_constant(FC_QSA_MROPE)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]]
 ) {
@@ -185,7 +211,7 @@ kernel void tfc_qsa_prep_flat(
     const bool do_k = (tgid.x == IH) && ((tok % CR) == CR - 1u);
     const ulong elem_b = FC_QSA_BKEYS_F16 ? 2ul : 4ul;
     device uchar* bdst = do_k ? (bkeys_raw + ulong(tok / CR) * ID * elem_b) : nullptr;
-    tfc_qsa_prep_body(proj, q_ln, k_ln, q_out_raw, ring, bdst, p, tgid, lane, do_k);
+    tfc_qsa_prep_body(proj, q_ln, k_ln, q_out_raw, ring, bdst, FC_QSA_MROPE ? pos3d : nullptr, p, tgid, lane, do_k);
 }
 
 kernel void tfc_qsa_prep_paged(
@@ -197,6 +223,7 @@ kernel void tfc_qsa_prep_paged(
     constant TfcQ4KvSlabTableRW& slabs [[buffer(5)]],
     constant TfcQsaParams& p       [[buffer(6)]],
     const device uint*   phys_pt   [[buffer(7)]],
+    const device int*    pos3d     [[buffer(8), function_constant(FC_QSA_MROPE)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]]
 ) {
@@ -212,7 +239,7 @@ kernel void tfc_qsa_prep_paged(
         const ulong elem_b = FC_QSA_BKEYS_F16 ? 2ul : 4ul;
         bdst = slabs.bk_slab[sidx] + (ulong(pg_s) * 8ul + bk_in_pg) * ID * elem_b;
     }
-    tfc_qsa_prep_body(proj, q_ln, k_ln, q_out_raw, ring, bdst, p, tgid, lane, do_k);
+    tfc_qsa_prep_body(proj, q_ln, k_ln, q_out_raw, ring, bdst, FC_QSA_MROPE ? pos3d : nullptr, p, tgid, lane, do_k);
 }
 
 // ============================================================================

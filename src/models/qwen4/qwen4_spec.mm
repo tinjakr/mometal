@@ -56,8 +56,10 @@ void Qwen4Model::Impl::encode_df_linear(id<MTLComputeCommandEncoder> enc, const 
 }
 
 void Qwen4Model::Impl::encode_df_context_commit(id<MTLComputeCommandEncoder> enc, uint32_t cap_row_off,
-                                                uint32_t n_rows, uint32_t pos_start) const {
+                                                uint32_t n_rows, uint32_t pos_start,
+                                                int32_t rope_offset_override) const {
     if (n_rows == 0u) return;
+    const int32_t eff_rope_offset = (rope_offset_override == INT32_MIN) ? static_cast<int32_t>(rope_delta) : rope_offset_override;
     const DFlashConfig& c = df.engine->config();
     const uint32_t H = static_cast<uint32_t>(c.hidden_size);
     const uint32_t Hkv = static_cast<uint32_t>(c.num_kv_heads);
@@ -114,7 +116,7 @@ void Qwen4Model::Impl::encode_df_context_commit(id<MTLComputeCommandEncoder> enc
             q4m::barrier(enc);
         }
 
-        const q4m::DFlashKvWriteParams kp{sub, Hkv, Dh, pos_start + done, win, c.rope_theta, c.rms_eps, 0};
+        const q4m::DFlashKvWriteParams kp{sub, Hkv, Dh, pos_start + done, win, c.rope_theta, c.rms_eps, eff_rope_offset};
         const size_t kv_slice = size_t(sub) * Hkv * Dh * sizeof(float);
         if (sub <= 8u) {
             for (int l = 0; l < c.num_layers; ++l) {
@@ -154,6 +156,52 @@ void Qwen4Model::Impl::encode_df_context_commit(id<MTLComputeCommandEncoder> enc
             q4m::barrier(enc);
         }
         done += sub;
+    }
+}
+
+void Qwen4Model::Impl::encode_df_context_commit_mrope(id<MTLComputeCommandEncoder> enc, uint32_t cap_row_off,
+                                                      uint32_t n_rows, uint32_t pos_start,
+                                                      const int* pos3d_cap, int end_rope_delta) const {
+    if (n_rows == 0u) return;
+    if (pos3d_cap == nullptr) {
+        encode_df_context_commit(enc, cap_row_off, n_rows, pos_start);
+        return;
+    }
+    const int n = static_cast<int>(n_rows);
+    int r = 0;
+    while (r < n) {
+        const int t_r = pos3d_cap[static_cast<size_t>(r) * 3u + 0u];
+        const int d_r = t_r - (static_cast<int>(pos_start) + r);
+        if (r + 1 < n && pos3d_cap[static_cast<size_t>(r + 1) * 3u + 0u] == t_r) {
+            int end_img = r + 1;
+            while (end_img < n && pos3d_cap[static_cast<size_t>(end_img) * 3u + 0u] == t_r) ++end_img;
+            const int img_delta = (end_img < n)
+                ? (pos3d_cap[static_cast<size_t>(end_img) * 3u + 0u] - (static_cast<int>(pos_start) + end_img))
+                : end_rope_delta;
+            int end_run = end_img;
+            while (end_run < n) {
+                const int tr = pos3d_cap[static_cast<size_t>(end_run) * 3u + 0u];
+                if (end_run + 1 < n && pos3d_cap[static_cast<size_t>(end_run + 1) * 3u + 0u] == tr) break;
+                if (tr - (static_cast<int>(pos_start) + end_run) != img_delta) break;
+                ++end_run;
+            }
+            encode_df_context_commit(enc, cap_row_off + static_cast<uint32_t>(r),
+                                     static_cast<uint32_t>(end_run - r),
+                                     pos_start + static_cast<uint32_t>(r), img_delta);
+            r = end_run;
+        } else {
+            int end_txt = r + 1;
+            while (end_txt < n) {
+                const int tr = pos3d_cap[static_cast<size_t>(end_txt) * 3u + 0u];
+                if (end_txt + 1 < n && pos3d_cap[static_cast<size_t>(end_txt + 1) * 3u + 0u] == tr) break;
+                if (tr - (static_cast<int>(pos_start) + end_txt) != d_r) break;
+                ++end_txt;
+            }
+            encode_df_context_commit(enc, cap_row_off + static_cast<uint32_t>(r),
+                                     static_cast<uint32_t>(end_txt - r),
+                                     pos_start + static_cast<uint32_t>(r), d_r);
+            r = end_txt;
+        }
     }
 }
 
@@ -200,7 +248,7 @@ void Qwen4Model::Impl::encode_df_draft_step(id<MTLComputeCommandEncoder> enc, in
     num_splits = std::clamp(num_splits, 1u, std::min(Df::kMaxSplitSlots / (B * Hq), std::max(1u, (eff_ctx + B + 31u) / 32u)));
 
     const q4m::DFlashNormParams np_b{B, H, eps};
-    const q4m::DFlashQkvPrepParams qkvp{B, Hq, Hkv, Dh, static_cast<uint32_t>(start_pos), c.rope_theta, eps, 0};
+    const q4m::DFlashQkvPrepParams qkvp{B, Hq, Hkv, Dh, static_cast<uint32_t>(start_pos), c.rope_theta, eps, static_cast<int32_t>(rope_delta)};
     q4m::UnifiedAttnParams up{};
     up.Q_batch = B;
     up.kv_len = static_cast<uint32_t>(df.kv_len);
@@ -389,7 +437,8 @@ void Qwen4Model::Impl::encode_commit(id<MTLComputeCommandEncoder> enc) {
 
 // The MTP layer on `rows` rows: hidden states hin rows [0, rows), token embeddings e rows [e_row0, e_row0 + rows), RoPE
 // positions pos0.. (its KV cache rows); output streams in mtp.h rows [0, rows).
-void Qwen4Model::Impl::encode_mtp_layer(id<MTLComputeCommandEncoder> enc, uint32_t rows, uint32_t pos0, size_t e_row0) {
+void Qwen4Model::Impl::encode_mtp_layer(id<MTLComputeCommandEncoder> enc, uint32_t rows, uint32_t pos0, size_t e_row0,
+                                        const q4m::RopeArgs& rope) {
     Mtp& T = mtp;
     const uint32_t D = dims.D, HC = dims.HC;
     struct RowNormRtHost { uint32_t M, D; float eps; };
@@ -415,7 +464,7 @@ void Qwen4Model::Impl::encode_mtp_layer(id<MTLComputeCommandEncoder> enc, uint32
     q4m::barrier(enc);
     const bool fuse_inj = (rows <= 3u);
     if (!ctx.supports_residency_set()) use_kv_slab_resources(enc, T.kv, mtp_pool.num_slabs(), true);
-    br.encode_attn(enc, T.at, T.kv, x, y, rows, pos0, fuse_inj ? T.h : nil, fuse_inj ? inject : nil, buf_mtp_pt);
+    br.encode_attn(enc, T.at, T.kv, x, y, rows, pos0, fuse_inj ? T.h : nil, fuse_inj ? inject : nil, buf_mtp_pt, rope);
     q4m::barrier(enc);
     if (fuse_inj) hc.encode_mix(enc, T.mlp_hc, T.h, x, inject, rows);
     else          hc.encode_inject_mix(enc, T.mlp_hc, T.h, y, x, inject, rows);
@@ -458,7 +507,8 @@ void Qwen4Model::Impl::encode_draft_head(id<MTLComputeCommandEncoder> enc) {
 // verify. Then the draft head on the row of the last emitted token (a verify: row n, found on the GPU) and its
 // main-model streams to hpend. Without an argmax (an inner prefill chunk) the last row stays pending.
 void Qwen4Model::Impl::encode_mtp_sync(id<MTLComputeCommandEncoder> enc, const int* tokens, uint32_t M, uint32_t pos_before,
-                                       bool last, bool verify, id hm) {
+                                       bool last, bool verify, id hm, const float* const* vis_ptrs,
+                                       id pos3d_buf, size_t pos3d_off, const int* batch_pos3d, uint32_t batch_pos0) {
     Mtp& T = mtp;
     const uint32_t D = dims.D, row = dims.HC * dims.D, R = dims.max_rows;
     float* ef = static_cast<float*>([(id<MTLBuffer>)T.e contents]);
@@ -475,8 +525,13 @@ void Qwen4Model::Impl::encode_mtp_sync(id<MTLComputeCommandEncoder> enc, const i
         br.encode_copy_f32(enc, T.hpend, 0, T.hin, 0, row);
         if (split) {
             embed.gather_f32(known.data(), 1, ef);
+            if (vis_ptrs != nullptr && vis_ptrs[0] != nullptr)
+                std::memcpy(ef, vis_ptrs[0], size_t(D) * sizeof(float));
             q4m::barrier(enc);
-            encode_mtp_layer(enc, 1u, pos_before - 1u, 0);
+            const size_t pend_p3d_off = (pos3d_buf != nil && pos3d_off >= 3u * sizeof(int)) ? (pos3d_off - 3u * sizeof(int)) : 0u;
+            encode_mtp_layer(enc, 1u, pos_before - 1u, 0,
+                             make_rope_args(pos_before - 1u, static_cast<int32_t>(rope_delta),
+                                            pos3d_buf, pend_p3d_off, batch_pos3d, batch_pos0));
             q4m::barrier(enc);
         }
     }
@@ -484,13 +539,31 @@ void Qwen4Model::Impl::encode_mtp_sync(id<MTLComputeCommandEncoder> enc, const i
     const size_t e0 = split ? size_t(R) : 0u;     // e row of hin row 0 in the call's pass
     if (nc > 0) br.encode_copy_f32(enc, hm, 0, T.hin, size_t(r0) * row * 4u, nc * row);
     const size_t n_known = split ? known.size() - 1u : known.size();
-    if (n_known > 0) embed.gather_f32(known.data() + (split ? 1 : 0), static_cast<int>(n_known), ef + e0 * D);
+    if (n_known > 0) {
+        embed.gather_f32(known.data() + (split ? 1 : 0), static_cast<int>(n_known), ef + e0 * D);
+        if (vis_ptrs != nullptr) {
+            if (r0 == 1u && vis_ptrs[0] != nullptr)
+                std::memcpy(ef + e0 * D, vis_ptrs[0], size_t(D) * sizeof(float));
+            if (!verify) {
+                for (uint32_t j = 0; j + 1u < M; ++j) {
+                    if (vis_ptrs[j + 1u] != nullptr)
+                        std::memcpy(ef + (e0 + r0 + j) * D, vis_ptrs[j + 1u], size_t(D) * sizeof(float));
+                }
+            }
+        }
+    }
     if (verify) encode_embed_gpu(enc, T.vargmax, M, e0);
     else if (last) encode_embed_gpu(enc, argmax, 1u, e0 + r0 + M - 1u);
     const uint32_t rows = r0 + nc;
     if (rows > 0) {
         q4m::barrier(enc);
-        encode_mtp_layer(enc, rows, pos_before - r0, e0);
+        const uint32_t mtp_pos0 = pos_before - r0;
+        const size_t mtp_p3d_off = (pos3d_buf != nil && pos3d_off >= size_t(r0) * 3u * sizeof(int))
+                                       ? (pos3d_off - size_t(r0) * 3u * sizeof(int))
+                                       : 0u;
+        encode_mtp_layer(enc, rows, mtp_pos0, e0,
+                         make_rope_args(mtp_pos0, static_cast<int32_t>(rope_delta),
+                                        pos3d_buf, mtp_p3d_off, batch_pos3d, batch_pos0));
     }
     q4m::barrier(enc);
     if (verify) {   // row n: n = the leading drafts equal to the verify's argmax rows
@@ -523,7 +596,7 @@ double Qwen4Model::Impl::run_mtp_step(uint32_t pos0, int token, bool from_pend, 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
     br.encode_copy_f32(enc, from_pend ? T.hpend : T.hlast, 0, T.hin, 0, row);
     q4m::barrier(enc);
-    encode_mtp_layer(enc, 1u, pos0, 0);
+    encode_mtp_layer(enc, 1u, pos0, 0, make_rope_args(pos0, static_cast<int32_t>(rope_delta)));
     q4m::barrier(enc);
     br.encode_copy_f32(enc, T.h, 0, T.hlast, 0, row);
     q4m::barrier(enc);
@@ -560,7 +633,8 @@ double Qwen4Model::Impl::run_mtp_rows(uint32_t h_row0, uint32_t rows, const int*
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     br.encode_copy_f32(enc, h, size_t(h_row0) * row * 4u, T.hin, 0, rows * row);
     q4m::barrier(enc);
-    encode_mtp_layer(enc, rows, static_cast<uint32_t>(pos) + h_row0, 0);
+    const uint32_t mtp_pos0 = static_cast<uint32_t>(pos) + h_row0;
+    encode_mtp_layer(enc, rows, mtp_pos0, 0, make_rope_args(mtp_pos0, static_cast<int32_t>(rope_delta)));
     q4m::barrier(enc);
     br.encode_copy_f32(enc, T.h, size_t(rows - 1u) * row * 4u, T.hlast, 0, row);
     br.encode_copy_f32(enc, h, size_t(h_row0 + rows - 1u) * row * 4u, T.hpend, 0, row);
@@ -911,8 +985,9 @@ void Qwen4Model::dflash_round(int anchor_token, Sampler* sampler, std::vector<in
     I.mtp.vM = M;
     D.pending_commit = n + 1;
     D.pending_pos = old_pos;
+    I.record_text_pos3d(old_pos, n + 1, I.rope_delta);
     I.pos += n + 1;
-    I.kv_pool.commit_tokens(I.active_kv_pages, old_pos, vt.data(), n + 1, 0, 0);
+    I.kv_pool.commit_tokens(I.active_kv_pages, old_pos, vt.data(), n + 1, I.rope_delta, I.active_img_sig);
     I.kv_pool.truncate_seq(I.active_kv_pages, old_pos + n + 1);
     I.sync_page_table_gpu(false, static_cast<size_t>(old_pos >> RadixKvPool::PAGE_SHIFT));
     if (stats != nullptr) {
@@ -960,7 +1035,7 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     } else {   // the pending row with the real next token
         I.prepare_kv_write(old_pos - 1, 1, /*is_mtp=*/true);
         ms += I.run_mtp_step(static_cast<uint32_t>(old_pos - 1), anchor_token, /*from_pend=*/true);
-        I.mtp_pool.commit_tokens(I.mtp_kv_pages, old_pos - 1, &anchor_token, 1, 0, 0);
+        I.mtp_pool.commit_tokens(I.mtp_kv_pages, old_pos - 1, &anchor_token, 1, I.rope_delta, I.active_img_sig);
         I.sync_page_table_gpu(true, static_cast<size_t>((old_pos - 1) >> RadixKvPool::PAGE_SHIFT));
         vt.push_back(draft());
         conf.push_back(I.draft_conf());
@@ -1179,11 +1254,12 @@ void Qwen4Model::mtp_round(int anchor_token, Sampler* sampler, std::vector<int>&
     T.commit = true;
     T.keep = static_cast<uint32_t>(n + 1);
     T.vM = M;
+    I.record_text_pos3d(old_pos, n + 1, I.rope_delta);
     I.pos += n + 1;
-    I.kv_pool.commit_tokens(I.active_kv_pages, old_pos, vt.data(), n + 1, 0, 0);
+    I.kv_pool.commit_tokens(I.active_kv_pages, old_pos, vt.data(), n + 1, I.rope_delta, I.active_img_sig);
     I.kv_pool.truncate_seq(I.active_kv_pages, old_pos + n + 1);
     I.sync_page_table_gpu(false, static_cast<size_t>(old_pos >> RadixKvPool::PAGE_SHIFT));
-    I.mtp_pool.commit_tokens(I.mtp_kv_pages, old_pos, vt.data(), n + 1, 0, 0);
+    I.mtp_pool.commit_tokens(I.mtp_kv_pages, old_pos, vt.data(), n + 1, I.rope_delta, I.active_img_sig);
     I.mtp_pool.truncate_seq(I.mtp_kv_pages, old_pos + n + 1);
     I.sync_page_table_gpu(true, static_cast<size_t>(old_pos >> RadixKvPool::PAGE_SHIFT));
     if (stats != nullptr) {

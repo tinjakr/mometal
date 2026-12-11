@@ -27,6 +27,7 @@
 #include "sampler.hpp"
 #include "suffix_cache.hpp"
 #include "tile_cache.hpp"
+#include "vision.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -219,6 +220,68 @@ struct Qwen4Model::Impl {
     id e = nil, h = nil, x = nil, y = nil, inject = nil, h_last = nil, logits = nil, argmax = nil;
     int pos = 0;
 
+    // Vision tower (lazy-loaded on first image) and 3D M-RoPE multimodal state.
+    std::unique_ptr<QwenVisionTower> vision;
+    int image_token_id = 248056;
+    int rope_delta = 0;
+    std::vector<uint64_t> active_image_hashes;
+    uint64_t active_img_sig = 0;
+    static constexpr uint32_t kPos3dRing = 16u;
+    int32_t pos3d_ring[kPos3dRing][3] = {};
+    id buf_mrope_pos = nil;
+
+    void record_text_pos3d(int start_pos, int n_tokens, int cur_delta) noexcept {
+        if (n_tokens <= 0) return;
+        const int keep = std::min(n_tokens, static_cast<int>(kPos3dRing));
+        const int t0 = start_pos + n_tokens - keep;
+        for (int t = t0; t < start_pos + n_tokens; ++t) {
+            const int32_t rp = static_cast<int32_t>(t + cur_delta);
+            const uint32_t slot = static_cast<uint32_t>(t) & (kPos3dRing - 1u);
+            pos3d_ring[slot][0] = rp;
+            pos3d_ring[slot][1] = rp;
+            pos3d_ring[slot][2] = rp;
+        }
+    }
+    void record_mrope_pos3d(int start_pos, int n_tokens, const int* pos3d) noexcept {
+        if (n_tokens <= 0 || pos3d == nullptr) return;
+        const int keep = std::min(n_tokens, static_cast<int>(kPos3dRing));
+        const int i0 = n_tokens - keep;
+        for (int i = i0; i < n_tokens; ++i) {
+            const uint32_t slot = static_cast<uint32_t>(start_pos + i) & (kPos3dRing - 1u);
+            pos3d_ring[slot][0] = pos3d[static_cast<size_t>(i) * 3u + 0u];
+            pos3d_ring[slot][1] = pos3d[static_cast<size_t>(i) * 3u + 1u];
+            pos3d_ring[slot][2] = pos3d[static_cast<size_t>(i) * 3u + 2u];
+        }
+    }
+    q4m::RopeArgs make_rope_args(uint32_t chunk_pos, int32_t cur_delta, id pos3d_buf = nil, size_t pos3d_off = 0,
+                                 const int* batch_pos3d = nullptr, uint32_t batch_pos0 = 0u) const noexcept {
+        q4m::RopeArgs r{};
+        r.rope_offset = cur_delta;
+        r.pos3d = pos3d_buf;
+        r.pos3d_off = pos3d_off;
+        const uint32_t cr = bd.qsa ? bd.qsa_dims.compress : 0u;
+        if (cr > 1u && (chunk_pos % cr) != 0u) {
+            const uint32_t first = chunk_pos - (chunk_pos % cr);
+            if (batch_pos3d != nullptr && first >= batch_pos0) {
+                const size_t idx = static_cast<size_t>(first - batch_pos0) * 3u;
+                r.partial_pos3d[0] = batch_pos3d[idx + 0u];
+                r.partial_pos3d[1] = batch_pos3d[idx + 1u];
+                r.partial_pos3d[2] = batch_pos3d[idx + 2u];
+            } else {
+                const uint32_t slot = first & (kPos3dRing - 1u);
+                r.partial_pos3d[0] = pos3d_ring[slot][0];
+                r.partial_pos3d[1] = pos3d_ring[slot][1];
+                r.partial_pos3d[2] = pos3d_ring[slot][2];
+            }
+            const int32_t expected = static_cast<int32_t>(first) + cur_delta;
+            r.has_partial_pos3d = (pos3d_buf != nil) ||
+                                  (r.partial_pos3d[0] != expected ||
+                                   r.partial_pos3d[1] != expected ||
+                                   r.partial_pos3d[2] != expected);
+        }
+        return r;
+    }
+
     // Paged COW RadixKvPool (main attention layers + independent 1-layer pool for MTP).
     RadixKvPool kv_pool, mtp_pool;
     std::vector<uint32_t> active_kv_pages, synced_kv_pt;
@@ -230,7 +293,11 @@ struct Qwen4Model::Impl {
     static constexpr size_t MAX_RAM_SNAPSHOTS = 6u;
     struct RamSnapshot {
         std::vector<int> tokens;
+        std::vector<uint64_t> image_hashes;
+        uint64_t img_sig = 0;
         int position = 0;
+        int rope_delta = 0;
+        int32_t pos3d_ring[kPos3dRing][3] = {};
         std::vector<uint32_t> page_slots;
         std::vector<uint32_t> mtp_page_slots;
         id state_buf = nil;          // GPU private: GDN conv+ssm, PLE conv_state, MTP hlast+hpend
@@ -555,7 +622,9 @@ struct Qwen4Model::Impl {
     void encode_df_linear(id<MTLComputeCommandEncoder> enc, const DFlashQ4Weight& w, const __strong id* pso_set,
                           id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M) const;
     void encode_df_context_commit(id<MTLComputeCommandEncoder> enc, uint32_t cap_row_off, uint32_t n_rows,
-                                  uint32_t pos_start) const;
+                                  uint32_t pos_start, int32_t rope_offset_override = INT32_MIN) const;
+    void encode_df_context_commit_mrope(id<MTLComputeCommandEncoder> enc, uint32_t cap_row_off, uint32_t n_rows,
+                                        uint32_t pos_start, const int* pos3d_cap, int end_rope_delta) const;
     void flush_df_pending_commit();
     void encode_df_draft_step(id<MTLComputeCommandEncoder> enc, int start_pos, int anchor_token, Sampler* sampler);
 
@@ -563,7 +632,9 @@ struct Qwen4Model::Impl {
     // recorded and before its commit (the CPU-side inputs it reads may still be changed then).
     void run_chunk(const int* tokens, uint32_t M, bool last, double* gpu_ms, bool verify = false,
                    const std::function<void()>& before_commit = nullptr, bool write_vlogits = true,
-                   const Sampler* compact_sampler = nullptr);
+                   const Sampler* compact_sampler = nullptr,
+                   const float* const* vis_ptrs = nullptr, const int* pos3d_host = nullptr,
+                   id pos3d_buf = nil, size_t pos3d_off = 0, int end_rope_delta = INT32_MIN);
     double enc_ms = 0.0;   // CPU time of the last run_chunk up to its last commit (MOMETAL_QWEN4_MTP_TRACE)
     bool alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages, bool is_mtp);
     void trim_empty_kv_slabs(uint32_t min_keep_slabs, bool is_mtp);
@@ -577,19 +648,25 @@ struct Qwen4Model::Impl {
     void copy_ring_tails_in(uint32_t n_pos, const float* src);
     void rebuild_suffix_from_history();
     // Two chunks of MA and MB tokens with input and shared-expert projections on the ANE (see run_pair's comment).
-    void run_pair(const int* tokens, uint32_t MA, uint32_t MB, bool last, double* gpu_ms);
+    void run_pair(const int* tokens, uint32_t MA, uint32_t MB, bool last, double* gpu_ms,
+                  const float* const* vis_ptrs = nullptr, const int* pos3d_host = nullptr,
+                  id pos3d_buf = nil, size_t pos3d_off = 0, int end_rope_delta = INT32_MIN);
     // Three chunks of M0, M1, M2 tokens with input, output, and shared-expert projections on the ANE (2-phase interleaved).
-    void run_triple(const int* tokens, uint32_t M0, uint32_t M1, uint32_t M2, bool last, double* gpu_ms);
+    void run_triple(const int* tokens, uint32_t M0, uint32_t M1, uint32_t M2, bool last, double* gpu_ms,
+                    const float* const* vis_ptrs = nullptr, const int* pos3d_host = nullptr,
+                    id pos3d_buf = nil, size_t pos3d_off = 0, int end_rope_delta = INT32_MIN);
     void dump_files(const int* tokens, uint32_t M);
     void dump_alloc(uint32_t rows);
     void load_mtp(const std::string& model_dir, const std::string& mtp_dir, int depth);
     void encode_commit(id<MTLComputeCommandEncoder> enc);
-    void encode_mtp_layer(id<MTLComputeCommandEncoder> enc, uint32_t rows, uint32_t pos0, size_t e_row0);
+    void encode_mtp_layer(id<MTLComputeCommandEncoder> enc, uint32_t rows, uint32_t pos0, size_t e_row0,
+                          const q4m::RopeArgs& rope);
     void encode_embed_gpu(id<MTLComputeCommandEncoder> enc, id ids, uint32_t rows, size_t e_row0);
     void encode_draft_head(id<MTLComputeCommandEncoder> enc);   // final mixer on hlast, then the head -> mtp.argmax[0]
     // hm: the main-model streams of the call's rows (h, or the second chunk's h1 with the ANE).
     void encode_mtp_sync(id<MTLComputeCommandEncoder> enc, const int* tokens, uint32_t M, uint32_t pos_before, bool last, bool verify,
-                         id hm);
+                         id hm, const float* const* vis_ptrs = nullptr, id pos3d_buf = nil, size_t pos3d_off = 0,
+                         const int* batch_pos3d = nullptr, uint32_t batch_pos0 = 0u);
     void mtp_after(bool last, bool verify);   // after a call's last command buffer: the next round's first draft
     double run_mtp_step(uint32_t pos0, int token, bool from_pend, bool wait = true);
     double wait_mtp_step();   // waits for chain_cb; returns its GPU ms

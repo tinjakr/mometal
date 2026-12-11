@@ -47,7 +47,7 @@ struct Branches::Impl {
     uint32_t head_n = 0, head_k = 0;
     // Decode: fused GDN core (M <= kDecodeRows), output projections with HC inject, and fused multi-segment input GEMVs.
     id gdn_core_m1 = nil, gdn_core = nil, gdn_core_512_p1 = nil, gdn_core_512_p2 = nil;
-    id gdn_in = nil, attn_in3 = nil, attn_in_dense = nil, attn_in_sparse = nil, attn_dec = nil, attn_dec_m2 = nil, attn_prep = nil;
+    id gdn_in = nil, attn_in3 = nil, attn_in_dense = nil, attn_in_sparse = nil, attn_dec = nil, attn_dec_m2 = nil, attn_prep = nil, attn_prep_mrope = nil;
     uint32_t gdn_core_tg = 32u * kQ4dGdnSg;
     id gdn_in_m2 = nil, attn_in3_m2 = nil, attn_in_dense_m2 = nil, attn_in_sparse_m2 = nil;   // M = 2 fused input GEMV
     id gdn_in_m8 = nil, attn_in3_m8 = nil, attn_in_dense_m8 = nil, attn_in_sparse_m8 = nil;   // M = 3..8 fused register-MMA input
@@ -241,6 +241,7 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
     attn_cfg.enable_p1_scalar = false;
     attn_cfg.enable_p1_2d = true;
     attn_cfg.enable_prep = true;
+    attn_cfg.enable_mrope = true;
     attn_cfg.paged_kv = d.paged_kv;
     attn_cfg.cache_tag = "tfc_qwen4";
     I.attn_exec.init(dev, attn_cfg);
@@ -325,7 +326,8 @@ void Branches::init(id<MTLDevice> dev, const BranchDims& d, const std::vector<co
         const char* prep_fn = d.paged_kv
             ? (d.bkeys_f16 ? "tfc_q4d_attn_prep_paged_f16" : "tfc_q4d_attn_prep_paged_f32")
             : (d.bkeys_f16 ? "tfc_q4d_attn_prep_flat_f16"  : "tfc_q4d_attn_prep_flat_f32");
-        I.attn_prep = make_tfc_pipeline(dev, q4d_lib, prep_fn, attn_prep_u32, {}, 0x0C18u, true);
+        I.attn_prep = make_tfc_pipeline(dev, q4d_lib, prep_fn, attn_prep_u32, {{mi::fc::FC_M_ROPE, false}}, 0x0C18u, true);
+        I.attn_prep_mrope = make_tfc_pipeline(dev, q4d_lib, prep_fn, attn_prep_u32, {{mi::fc::FC_M_ROPE, true}}, 0x0C18u, true);
         if (d.paged_kv) {
             const std::vector<std::pair<uint32_t, uint32_t>> kv_u32 = {
                 {mi::fc::FC_NUM_KV_HEADS, d.Hkv}, {mi::fc::FC_KV_BITS, d.kv_bits}
@@ -856,7 +858,7 @@ void Branches::encode_out(id<MTLComputeCommandEncoder> enc, const Q4W& w, id x, 
 }
 
 void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
-                           uint32_t pos, id h, id inject, id phys_pt) {
+                           uint32_t pos, id h, id inject, id phys_pt, const RopeArgs& rope) {
     const Impl& I = *impl_;
     const BranchDims& d = I.d;
     if (M == 0 || M > d.max_rows) throw std::runtime_error("qwen4: encode_attn row count " + std::to_string(M) + " outside 1.." +
@@ -920,8 +922,11 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
         // Core with Q/K/V and index_qk_proj already projected: single fused prep dispatch.
         const uint32_t kv_len = pos + M;
         const struct {
-            uint32_t M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q, pad;
+            uint32_t M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q;
+            int32_t rope_offset;
             float rope_theta, eps;
+            int32_t partial_pos3d[3];
+            uint32_t has_partial_pos3d;
         } apr{M,
               pos,
               d.rotary_dim,
@@ -929,10 +934,13 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
               qsa ? (sparse ? d.qsa_dims.IH * d.qsa_dims.ID : 0u) : 0u,
               qsa ? I.qsa.ring_mask() : 0u,
               sparse ? 1u : 0u,
-              0u,
+              rope.rope_offset,
               d.rope_theta,
-              d.eps};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_prep];
+              d.eps,
+              {rope.partial_pos3d[0], rope.partial_pos3d[1], rope.partial_pos3d[2]},
+              rope.has_partial_pos3d ? 1u : 0u};
+        const bool use_mrope = (rope.pos3d != nil && I.attn_prep_mrope != nil);
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_mrope ? I.attn_prep_mrope : I.attn_prep)];
         if (qsa) {
             bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, I.yg, I.z, kv0, kv1, I.qsa.proj(), w.idx.q_ln, w.idx.k_ln,
                                I.qsa.q_buf(), c.idx.ring, d.paged_kv ? I.dummy : c.idx.bkeys});
@@ -941,6 +949,7 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
                                I.dummy, I.dummy, I.dummy});
         }
         [enc setBytes:&apr length:sizeof(apr) atIndex:15];
+        if (use_mrope) [enc setBuffer:(id<MTLBuffer>)rope.pos3d offset:rope.pos3d_off atIndex:16];
         [enc dispatchThreadgroups:MTLSizeMake(d.Hq + d.Hkv + (qsa ? (d.qsa_dims.IH + 1u) : 0u), M, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         barrier(enc);
@@ -1007,14 +1016,14 @@ void Branches::encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& 
     encode_linear(enc, w.q, x, 0, qp, 0, M);
     encode_linear(enc, w.k, x, 0, kp, 0, M);
     encode_linear(enc, w.v, x, 0, vp, 0, M);
-    encode_attn_core(enc, w, c, x, M, pos, /*proj_barrier=*/true, /*idx_ready=*/false, phys_pt);
+    encode_attn_core(enc, w, c, x, M, pos, /*proj_barrier=*/true, /*idx_ready=*/false, phys_pt, rope);
     encode_out(enc, w.o, I.gn, y, M, h, inject);
 }
 
 // proj_barrier: the caller recorded the q/k/v projections without a barrier after them (this records the indexer projection
 // next to them, then the barrier); else it put a barrier after them (the indexer projection gets its own).
 void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, uint32_t M, uint32_t pos,
-                                bool proj_barrier, bool idx_ready, id phys_pt) {
+                                bool proj_barrier, bool idx_ready, id phys_pt, const RopeArgs& rope) {
     Impl& I = *impl_;
     const BranchDims& d = I.d;
     if (M == 0 || M > d.max_rows) throw std::runtime_error("qwen4: encode_attn row count " + std::to_string(M) + " outside 1.." +
@@ -1033,8 +1042,11 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
 
     if (M <= kDecodeRows) {
         const struct {
-            uint32_t M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q, pad;
+            uint32_t M, pos, rotary_dim, proj_stride, k_off, ring_mask, do_q;
+            int32_t rope_offset;
             float rope_theta, eps;
+            int32_t partial_pos3d[3];
+            uint32_t has_partial_pos3d;
         } apr{M,
               pos,
               d.rotary_dim,
@@ -1042,10 +1054,13 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
               qsa ? (sparse ? d.qsa_dims.IH * d.qsa_dims.ID : 0u) : 0u,
               qsa ? I.qsa.ring_mask() : 0u,
               sparse ? 1u : 0u,
-              0u,
+              rope.rope_offset,
               d.rope_theta,
-              d.eps};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)I.attn_prep];
+              d.eps,
+              {rope.partial_pos3d[0], rope.partial_pos3d[1], rope.partial_pos3d[2]},
+              rope.has_partial_pos3d ? 1u : 0u};
+        const bool use_mrope = (rope.pos3d != nil && I.attn_prep_mrope != nil);
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_mrope ? I.attn_prep_mrope : I.attn_prep)];
         if (qsa) {
             bind_buffers(enc, {qp, kp, vp, w.q_norm, w.k_norm, aq, gate, kv0, kv1, I.qsa.proj(), w.idx.q_ln, w.idx.k_ln,
                                I.qsa.q_buf(), c.idx.ring, d.paged_kv ? I.dummy : c.idx.bkeys});
@@ -1054,14 +1069,15 @@ void Branches::encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeig
                                I.dummy, I.dummy, I.dummy});
         }
         [enc setBytes:&apr length:sizeof(apr) atIndex:15];
+        if (use_mrope) [enc setBuffer:(id<MTLBuffer>)rope.pos3d offset:rope.pos3d_off atIndex:16];
         [enc dispatchThreadgroups:MTLSizeMake(d.Hq + d.Hkv + (qsa ? (d.qsa_dims.IH + 1u) : 0u), M, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     } else {
         const FullAttnParams fp{M,          d.Hq, d.Hkv, d.Dh, d.rotary_dim, pos, kv_len, d.rope_theta, d.eps,
-                                1.0f / std::sqrt(float(d.Dh)), 1u, 0, 0u, 0u};
-        I.attn_exec.encode_q_prep(enc, qp, w.q_norm, aq, gate, fp);
-        I.attn_exec.encode_kv_prep(enc, kp, vp, w.k_norm, fp, kv0, kv1, d.paged_kv);
-        if (qsa) I.qsa.encode_prep(enc, w.idx, c.idx, M, pos, sparse, phys_pt);
+                                1.0f / std::sqrt(float(d.Dh)), 1u, rope.rope_offset, 0u, 0u};
+        I.attn_exec.encode_q_prep(enc, qp, w.q_norm, aq, gate, fp, rope.pos3d, rope.pos3d_off);
+        I.attn_exec.encode_kv_prep(enc, kp, vp, w.k_norm, fp, kv0, kv1, d.paged_kv, rope.pos3d, rope.pos3d_off);
+        if (qsa) I.qsa.encode_prep(enc, w.idx, c.idx, M, pos, sparse, phys_pt, rope);
     }
     barrier(enc);
     if (sparse) {

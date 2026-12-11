@@ -496,9 +496,10 @@ std::string probe_safetensors_header_prefix(const std::string& path) {
         Json hdr = parse_json(hstr);
         if (!hdr.is_object()) return "";
         const auto& obj = hdr.as_object();
-        if (obj.count("vision_tower.patch_embed.proj.weight")) return "vision_tower.";
-        if (obj.count("model.visual.patch_embed.proj.weight")) return "model.visual.";
-        if (obj.count("visual.patch_embed.proj.weight"))       return "visual.";
+        if (obj.count("vision_tower.patch_embed.proj.weight"))       return "vision_tower.";
+        if (obj.count("model.vision_tower.patch_embed.proj.weight")) return "model.vision_tower.";
+        if (obj.count("model.visual.patch_embed.proj.weight"))       return "model.visual.";
+        if (obj.count("visual.patch_embed.proj.weight"))             return "visual.";
     } catch (...) {
         return "";
     }
@@ -514,9 +515,10 @@ std::string probe_vision_prefix_on_disk(const std::string& model_dir) {
             Json idx = parse_json(read_file_to_string(index_path));
             if (!idx.is_object() || !idx.contains("weight_map") || !idx["weight_map"].is_object()) return "";
             const auto& wm = idx["weight_map"].as_object();
-            if (wm.count("vision_tower.patch_embed.proj.weight")) return "vision_tower.";
-            if (wm.count("model.visual.patch_embed.proj.weight")) return "model.visual.";
-            if (wm.count("visual.patch_embed.proj.weight"))       return "visual.";
+            if (wm.count("vision_tower.patch_embed.proj.weight"))       return "vision_tower.";
+            if (wm.count("model.vision_tower.patch_embed.proj.weight")) return "model.vision_tower.";
+            if (wm.count("model.visual.patch_embed.proj.weight"))       return "model.visual.";
+            if (wm.count("visual.patch_embed.proj.weight"))             return "visual.";
         } catch (...) {
             return "";
         }
@@ -702,9 +704,13 @@ void QwenVisionTower::init_pipelines_and_weights(const SafetensorsStore& store, 
                patch_w_.shape[3] == patch_size_ &&
                patch_w_.shape[4] == patch_size_) {
         patch_w_channel_first_ = true;  // PyTorch nn.Conv3d [O, C, T, H, W]
+    } else if (patch_w_.shape.size() == 2 &&
+               patch_w_.shape[0] == hidden_size_ &&
+               patch_w_.shape[1] == patch_dim) {
+        patch_w_channel_first_ = true;  // mlx-lm flattened PyTorch Conv3d [O, C*T*H*W]
     } else {
         throw std::runtime_error(
-            "Unsupported vision patch_embed.proj.weight Conv3d shape (expected [O,T,H,W,C] or [O,C,T,H,W])");
+            "Unsupported vision patch_embed.proj.weight Conv3d shape (expected [O,T,H,W,C], [O,C,T,H,W], or [O,C*T*H*W])");
     }
 
     patch_b_ = store.get(pfx + "patch_embed.proj.bias");
@@ -769,6 +775,7 @@ void QwenVisionTower::init_pipelines_and_weights(const SafetensorsStore& store, 
 QwenVisionTower::QwenVisionTower(MetalContext& ctx, const SafetensorsStore& store, const std::string& model_dir)
     : ctx_(ctx), model_dir_(model_dir) {
     if (store.has("vision_tower.patch_embed.proj.weight")) pfx_ = "vision_tower.";
+    else if (store.has("model.vision_tower.patch_embed.proj.weight")) pfx_ = "model.vision_tower.";
     else if (store.has("model.visual.patch_embed.proj.weight")) pfx_ = "model.visual.";
     else if (store.has("visual.patch_embed.proj.weight")) pfx_ = "visual.";
     else return; // Text-only checkpoint (no vision weights)

@@ -42,6 +42,15 @@ struct QsaWeights {
 };
 QsaWeights load_qsa(const mi::SafetensorsStore& st, const std::string& prefix, const QsaDims& d);
 
+// Position / 3D M-RoPE parameters for Qwen4 attention and QSA indexer prep.
+struct RopeArgs {
+    int32_t rope_offset = 0;               // 1D decode/text offset (logical_pos + rope_offset)
+    id pos3d = nil;                        // optional shared int32 [M, 3] buffer for 3D M-RoPE
+    size_t pos3d_off = 0;                  // byte offset into pos3d
+    int32_t partial_pos3d[3] = {0, 0, 0};  // 3D (t, h, w) of logical token `pos - (pos % CR)` when pos % CR != 0
+    bool has_partial_pos3d = false;        // override 1D `first + rope_offset` for the partial block crossing pos
+};
+
 // Indexer state of one attention layer: the raw keys of the last `ring` tokens (float32 [ring, ID], row t & (ring - 1))
 // and one key per complete block (float32 [blocks, ID]).
 struct QsaState {
@@ -76,7 +85,7 @@ public:
     // this chunk completes. One dispatch, no barrier. In paged mode, s.bkeys holds the Q4KvSlabTable buffer and phys_pt
     // is the physical page table.
     void encode_prep(id<MTLComputeCommandEncoder> enc, const QsaWeights& w, const QsaState& s, uint32_t M, uint32_t pos,
-                     bool with_q, id phys_pt = nil);
+                     bool with_q, id phys_pt = nil, const RopeArgs& rope = {});
     // Scores and top-k blocks of every row (needs encode_prep with with_q before it, then a barrier). Ends with the last
     // top-k dispatch; puts barriers between its own dispatches. steps (timing): 1 scores only, 2 top-k only, 3 both.
     void encode_select(id<MTLComputeCommandEncoder> enc, const QsaState& s, uint32_t M, uint32_t pos, int steps = 3,

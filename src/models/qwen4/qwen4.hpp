@@ -148,7 +148,7 @@ public:
     // selection once a token has more than topk complete blocks); writes their K and V into rows pos..pos+M-1 of the
     // cache and their indexer keys into c.idx. Throws when pos + M > c.cap. h and inject as in encode_gdn.
     void encode_attn(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, id y, uint32_t M,
-                     uint32_t pos, id h = nil, id inject = nil, id phys_pt = nil);
+                     uint32_t pos, id h = nil, id inject = nil, id phys_pt = nil, const RopeArgs& rope = {});
     // The parts of encode_gdn and encode_attn between the projections, also for callers that compute the projections
     // elsewhere (the ANE). They read the projections from proj_buf(): GDN 0 = qkv float32 [M, C], 1 = z [M, Hv Dv];
     // attention 0 = q_proj [M, 2 Hq Dh], 1 = k_proj, 2 = v_proj [M, Hkv Dh]. encode_gdn_core also reads x (in_proj_a and
@@ -158,7 +158,7 @@ public:
     void encode_gdn_core(id<MTLComputeCommandEncoder> enc, const GdnWeights& w, GdnState& s, id x, uint32_t M, bool z_ready,
                          uint32_t flush_keep = 0, GdnVerify* flush_v = nullptr);
     void encode_attn_core(id<MTLComputeCommandEncoder> enc, const AttnWeights& w, const KvCache& c, id x, uint32_t M, uint32_t pos,
-                          bool proj_barrier = false, bool idx_ready = false, id phys_pt = nil);
+                          bool proj_barrier = false, bool idx_ready = false, id phys_pt = nil, const RopeArgs& rope = {});
     // Paged KV COW page copy and paged <-> flat transfer (for MICACHE3 disk checkpoints).
     void encode_kv_copy_page(id<MTLComputeCommandEncoder> enc, const KvCache& c, uint32_t src_entry, uint32_t dst_entry,
                              uint32_t num_tokens, bool copy_bkeys);
@@ -251,6 +251,13 @@ public:
     // GPU and ANE work, then resets the model (position() 0) before the exception leaves it.
     const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) override;
     int forward_greedy(int token, StepStats* stats = nullptr) override;
+    bool has_vision() const override;
+    int image_token_id() const override;
+    EncodedImage encode_image_url(const std::string& url) override;
+    int count_image_tokens_url(const std::string& url) const override;
+    const float* forward_multimodal(
+        const int* tokens, int n_tokens, const std::vector<EncodedImage>& images,
+        int* out_argmax = nullptr, StepStats* stats = nullptr) override;
     // MTP speculative decoding (greedy): drafts from the MTP head, verified in one main-model call of up to kVerifyRows
     // rows; the emitted tokens are the verify's argmax rows (the accepted drafts and the token after them).
     bool has_mtp() const override;

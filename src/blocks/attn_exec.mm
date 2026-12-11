@@ -35,6 +35,8 @@ void AttnExec::init(id dev_id, const AttnExecConfig& cfg) {
     pso_combine_ = nil;
     pso_q_prep_ = nil;
     pso_kv_prep_ = nil;
+    pso_q_prep_mrope_ = nil;
+    pso_kv_prep_mrope_ = nil;
 
     if (cfg.Hq == 0u || cfg.Hkv == 0u || (cfg.Hq % cfg.Hkv) != 0u) {
         throw std::runtime_error("AttnExec: invalid Hq/Hkv configuration");
@@ -101,6 +103,14 @@ void AttnExec::init(id dev_id, const AttnExecConfig& cfg) {
             pso_kv_prep_ = MetalContext::pipeline_fc_cached(
                 dev, cfg.cache_tag, q38_lib, "qwen_full_attn_kv_prep_unified",
                 {{0u, cfg.kv_bits}, {1u, 0u}}, {{2u, cfg.paged_kv}}, PipelineHints::immutable_buffers(0x4u, true));
+            if (cfg.enable_mrope) {
+                pso_q_prep_mrope_ = MetalContext::pipeline_fc_cached(
+                    dev, cfg.cache_tag, q38_lib, "qwen_full_attn_q_prep_unified",
+                    {{1u, 1u}}, {{3u, false}}, PipelineHints::immutable_buffers(0x2u, true));
+                pso_kv_prep_mrope_ = MetalContext::pipeline_fc_cached(
+                    dev, cfg.cache_tag, q38_lib, "qwen_full_attn_kv_prep_unified",
+                    {{0u, cfg.kv_bits}, {1u, 1u}}, {{2u, cfg.paged_kv}}, PipelineHints::immutable_buffers(0x4u, true));
+            }
         }
     }
 }
@@ -155,19 +165,26 @@ void AttnExec::encode_2d_with_combine(id enc_id, id q_buf, id kv0, id kv1, id k_
 }
 
 void AttnExec::encode_q_prep(id enc_id, id qp_buf, const TensorView& q_norm,
-                             id q_out, id gate_out, const FullAttnParams& fp) const {
+                             id q_out, id gate_out, const FullAttnParams& fp,
+                             id pos3d, size_t pos3d_off) const {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_q_prep_];
+    const bool use_mrope = (pos3d != nil && pso_q_prep_mrope_ != nil);
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_mrope ? pso_q_prep_mrope_ : pso_q_prep_)];
     bind_buffers(enc, {qp_buf, q_norm, q_out, gate_out});
     [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+    if (use_mrope) {
+        [enc setBuffer:(id<MTLBuffer>)pos3d offset:pos3d_off atIndex:5];
+    }
     [enc dispatchThreadgroups:MTLSizeMake(fp.Hq, fp.M, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
 void AttnExec::encode_kv_prep(id enc_id, id kp_buf, id vp_buf, const TensorView& k_norm,
-                              const FullAttnParams& fp, id kv0, id kv1, bool is_paged) const {
+                              const FullAttnParams& fp, id kv0, id kv1, bool is_paged,
+                              id pos3d, size_t pos3d_off) const {
     id<MTLComputeCommandEncoder> enc = enc_id;
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_kv_prep_];
+    const bool use_mrope = (pos3d != nil && pso_kv_prep_mrope_ != nil);
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_mrope ? pso_kv_prep_mrope_ : pso_kv_prep_)];
     bind_buffers(enc, {kp_buf, vp_buf, k_norm});
     [enc setBytes:&fp length:sizeof(fp) atIndex:3];
     if (is_paged) {
@@ -175,6 +192,9 @@ void AttnExec::encode_kv_prep(id enc_id, id kp_buf, id vp_buf, const TensorView&
         [enc setBuffer:(id<MTLBuffer>)kv1 offset:0 atIndex:9];
     } else {
         bind_buffers(enc, {kv0, kv1}, 4);
+    }
+    if (use_mrope) {
+        [enc setBuffer:(id<MTLBuffer>)pos3d offset:pos3d_off atIndex:10];
     }
     [enc dispatchThreadgroups:MTLSizeMake(fp.Hkv, fp.M, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];

@@ -22,6 +22,7 @@ struct AttnExecConfig {
     bool enable_p1_m1_reg = false;
     bool enable_p1_reg4d  = false;
     bool enable_prep      = false;
+    bool enable_mrope     = false;
     bool paged_kv         = true;
     std::string cache_tag = "uattn";
 };
@@ -48,9 +49,10 @@ public:
 
     // Encode Q/KV prep (RoPE + QK-norm + gate split + flat/paged KV write) using qwen38_m30.metallib.
     void encode_q_prep(id enc, id qp_buf, const TensorView& q_norm, id q_out, id gate_out,
-                       const FullAttnParams& fp) const;
+                       const FullAttnParams& fp, id pos3d = nil, size_t pos3d_off = 0) const;
     void encode_kv_prep(id enc, id kp_buf, id vp_buf, const TensorView& k_norm,
-                        const FullAttnParams& fp, id kv0, id kv1, bool is_paged) const;
+                        const FullAttnParams& fp, id kv0, id kv1, bool is_paged,
+                        id pos3d = nil, size_t pos3d_off = 0) const;
 
     id pso_p1() const noexcept { return pso_p1_; }
     id pso_p1_2d() const noexcept { return pso_p1_2d_; }
@@ -71,6 +73,8 @@ private:
     id pso_combine_     = nil;
     id pso_q_prep_      = nil;
     id pso_kv_prep_     = nil;
+    id pso_q_prep_mrope_  = nil;
+    id pso_kv_prep_mrope_ = nil;
 };
 
 } // namespace mi::blocks
