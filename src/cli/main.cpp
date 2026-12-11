@@ -416,11 +416,74 @@ int Cli::run() {
     const ModelInfo& info = model->info();
     {
         ScopedAutoreleasePool arp;
+        std::vector<EncodedImage> encoded_images;
+        if (!image_paths.empty()) {
+            if (!model->has_vision()) {
+                std::fprintf(stderr, "Error: --image was passed, but this model has no vision tower.\n");
+                return 1;
+            }
+            if (raw_prompt) {
+                std::fprintf(stderr, "Error: --image cannot be combined with --raw.\n");
+                return 1;
+            }
+            auto encode_b64 = [](const uint8_t* data, size_t n) -> std::string {
+                static constexpr char kTab[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                std::string out;
+                out.reserve(((n + 2u) / 3u) * 4u);
+                for (size_t i = 0; i < n; i += 3u) {
+                    const uint32_t b0 = data[i];
+                    const uint32_t b1 = (i + 1u < n) ? data[i + 1u] : 0u;
+                    const uint32_t b2 = (i + 2u < n) ? data[i + 2u] : 0u;
+                    const uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+                    out.push_back(kTab[(v >> 18) & 63u]);
+                    out.push_back(kTab[(v >> 12) & 63u]);
+                    out.push_back((i + 1u < n) ? kTab[(v >> 6) & 63u] : '=');
+                    out.push_back((i + 2u < n) ? kTab[v & 63u] : '=');
+                }
+                return out;
+            };
+            for (const std::string& spec : image_paths) {
+                std::string url = spec;
+                if (spec.rfind("data:", 0) != 0) {
+                    std::string fpath = spec;
+                    if (fpath.rfind("file://", 0) == 0) fpath = fpath.substr(7);
+                    std::ifstream ifs(fpath, std::ios::binary | std::ios::ate);
+                    if (!ifs) {
+                        std::fprintf(stderr, "Error: failed to open image file: %s\n", fpath.c_str());
+                        return 1;
+                    }
+                    const std::streamoff sz = ifs.tellg();
+                    if (sz <= 0 || sz > static_cast<std::streamoff>(64ll * 1024ll * 1024ll)) {
+                        std::fprintf(stderr, "Error: image file empty or exceeds 64 MiB: %s\n", fpath.c_str());
+                        return 1;
+                    }
+                    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+                    ifs.seekg(0, std::ios::beg);
+                    if (!ifs.read(reinterpret_cast<char*>(raw.data()), sz)) {
+                        std::fprintf(stderr, "Error: failed to read image file: %s\n", fpath.c_str());
+                        return 1;
+                    }
+                    url = "data:application/octet-stream;base64," + encode_b64(raw.data(), raw.size());
+                }
+                EncodedImage enc = model->encode_image_url(url);
+                encoded_images.push_back(std::move(enc));
+            }
+        }
+
         std::vector<int> ids;
         if (!raw_prompt) {
             std::vector<ChatMessage> msgs;
-            if (!system_prompt.empty()) msgs.push_back(ChatMessage{"system", system_prompt, {}, {}, {}, {}, {}});
-            msgs.push_back(ChatMessage{"user", prompt, {}, {}, {}, {}, {}});
+            if (!system_prompt.empty()) msgs.push_back(ChatMessage{"system", system_prompt, {}, {}, {}, {}, {}, false});
+            if (!encoded_images.empty()) {
+                ChatMessage umsg{"user", "", {}, {}, {}, {}, {}, false};
+                for (const EncodedImage& enc : encoded_images) {
+                    umsg.parts.push_back(ContentPart{true, "", enc.num_tokens(), false});
+                }
+                if (!prompt.empty()) umsg.parts.push_back(ContentPart{false, prompt, 0, false});
+                msgs.push_back(std::move(umsg));
+            } else {
+                msgs.push_back(ChatMessage{"user", prompt, {}, {}, {}, {}, {}, false});
+            }
             ids = tok.encode_chat_template(msgs, true, effort);
         } else {
             ids = tok.encode(prompt, true);
@@ -438,7 +501,7 @@ int Cli::run() {
         PrefixCacheManager disk_cache(cache_dir, cache_max_bytes);
         int start_idx = 0;
         double restore_ms = 0.0;
-        if (disk_cache.enabled()) {
+        if (disk_cache.enabled() && encoded_images.empty()) {
             auto tr0 = std::chrono::steady_clock::now();
             std::vector<int> restored;
             start_idx = disk_cache.try_restore(*model, ids, restored);
@@ -453,7 +516,12 @@ int Cli::run() {
         int argmax_tok = 0;
         const float* logits = nullptr;
         const size_t min_save_toks = std::max<size_t>(32u, static_cast<size_t>(min_disk_cache_tokens));
-        if (disk_cache.enabled() && ids.size() >= min_save_toks && start_idx < static_cast<int>(ids.size()) - 1) {
+        if (!encoded_images.empty()) {
+            logits = model->forward_multimodal(
+                ids.data(), static_cast<int>(ids.size()), encoded_images,
+                sampler.is_greedy() ? &argmax_tok : nullptr, &pf
+            );
+        } else if (disk_cache.enabled() && ids.size() >= min_save_toks && start_idx < static_cast<int>(ids.size()) - 1) {
             int save_len = static_cast<int>(ids.size()) - 1;
             model->forward(ids.data() + start_idx, save_len - start_idx, nullptr, &pf);
             std::vector<int> prefix_toks(ids.begin(), ids.begin() + save_len);

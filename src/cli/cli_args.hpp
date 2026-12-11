@@ -51,6 +51,7 @@ inline void print_usage() {
         "  --seed N               RNG seed for stochastic sampling (default: 42)\n"
         "  --effort LEVEL         Reasoning effort: none|minimal|low|medium|high|xhigh (default: none)\n"
         "  --system TEXT          System prompt\n"
+        "  --image PATH|DATA_URI  Attach an image to `mometal run` (repeatable, requires vision model)\n"
         "  --raw                  Skip chat template, tokenize prompt directly\n"
         "  --synthetic            Use uniform random token IDs as the bench prompt\n"
         "  --mtp MODE             MTP speculative decoding: auto|off|<path> (default: auto)\n"
@@ -165,6 +166,7 @@ struct CliOptions {
     int max_disk_cache_gb = 6;
     int min_disk_cache_tokens = 1024;
     std::vector<std::string> suffix_dirs;
+    std::vector<std::string> image_paths;
     int mtp_depth = 0; // 0 = auto per arch (5 Qwen3.8, 1 Qwen4, 3 Inkling)
     int port = 8089;
     int max_tokens = 256;
@@ -289,6 +291,7 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--api-key") api_key = next();
             else if (a == "--no-keep-warm") enable_keep_warm = false;
             else if (a == "--suffix-dir") suffix_dirs.push_back(next());
+            else if (a == "--image" || a == "-i") image_paths.push_back(next());
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--no-nvfp4-act") exact_nvfp4_act = false;
             else if (model_dir.empty() && !a.empty() && a[0] != '-') {
@@ -333,6 +336,9 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
         if (!save_ref_path.empty()) save_ref_path = expand_tilde(save_ref_path);
         if (!eval_ref_path.empty()) eval_ref_path = expand_tilde(eval_ref_path);
         for (auto& sd : suffix_dirs) sd = expand_tilde(sd);
+        for (auto& ip : image_paths) {
+            if (ip.rfind("data:", 0) != 0 && ip.rfind("file://", 0) != 0) ip = expand_tilde(ip);
+        }
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Error: %s\n", ex.what());
         return false;

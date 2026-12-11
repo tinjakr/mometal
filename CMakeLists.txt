@@ -492,6 +492,17 @@ if(BUILD_TESTING)
     target_compile_options(test_qwen4_loop PRIVATE -Werror)
     add_test(NAME test_qwen4_loop COMMAND test_qwen4_loop)
 
+    # Qwen4 multimodal vision suite: vision tower prefix/2D-vs-5D parity, interleaved 3D M-RoPE parity
+    # across AttnExec / QSA / decode prep, and synthetic end-to-end Qwen4 multimodal forward/state tests.
+    add_executable(test_qwen4_vision tests/test_qwen4_vision.mm)
+    target_link_libraries(test_qwen4_vision PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_vision)
+    target_compile_options(test_qwen4_vision PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_qwen4_vision mometal_shaders)
+    endif()
+    add_test(NAME test_qwen4_vision COMMAND test_qwen4_vision)
+
     # Qwen4 end-to-end harness (not a test): prefill logits, teacher-forced and greedy decode, and perplexity on the full
     # model, written to files for comparison with mlx-lm. See the header of tests/qwen4_e2e.mm.
     add_executable(qwen4_e2e tests/qwen4_e2e.mm)
