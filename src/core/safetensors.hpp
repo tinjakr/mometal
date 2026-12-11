@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "quant_spec.hpp"
+
 #ifdef __OBJC__
 #import <Metal/Metal.h>
 #else
@@ -147,13 +149,16 @@ public:
     CpuMmapQ4Weight(const CpuMmapQ4Weight&) = delete;
     CpuMmapQ4Weight& operator=(const CpuMmapQ4Weight&) = delete;
 
-    // Opens <prefix>.weight / .scales / .biases from model_dir, located through index.json or a scan of *.safetensors.
-    bool open(const std::string& model_dir, const std::string& prefix);
+    // Opens <prefix>.weight (plus optional .scales / .biases) from model_dir, located through index.json or a scan of *.safetensors.
+    // Supports MLX affine quantization for bits in {3, 4, 5, 6, 8} and group_size in {32, 64, 128}, plus unquantized BF16/F16.
+    bool open(const std::string& model_dir, const std::string& prefix,
+              uint32_t expected_in_dim = 0u, const QuantConfigMap* qcfg = nullptr);
     void close();
 
     bool valid() const { return w_ptr_ != nullptr; }
     uint32_t out_dim() const { return out_dim_; }
     uint32_t in_dim() const { return in_dim_; }
+    const QuantSpec& quant_spec() const { return qspec_; }
 
     // Dequantizes the M requested rows into out_f32[M * in_dim]. An out-of-range token id reads row 0.
     void gather_f32(const int* token_ids, int M, float* out_f32) const;
@@ -168,11 +173,13 @@ private:
     const uint8_t*  w_ptr_ = nullptr;
     const uint8_t*  s_ptr_ = nullptr;
     const uint8_t*  b_ptr_ = nullptr;
+    DType w_dtype_ = DType::U32;
     DType s_dtype_ = DType::BF16;
     DType b_dtype_ = DType::BF16;
     uint32_t out_dim_ = 0;
     uint32_t in_dim_ = 0;
     uint32_t groups_per_row_ = 0;
+    QuantSpec qspec_ = QuantSpec::q4_g64();
 };
 
 DType parse_dtype(const std::string& s);

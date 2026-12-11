@@ -100,6 +100,7 @@ struct LinearShape {
     uint32_t K = 0;
     bool a16 = false;
     uint32_t roles = LIN_ALL;
+    uint32_t qscheme = 0u; // 0 == Q4_G64 (default fast path)
 };
 
 struct TfcLinearSpec {
@@ -164,22 +165,24 @@ struct TfcLinearArgs {
     std::vector<std::pair<uint32_t, bool>> b;
 };
 
-inline TfcLinearArgs swiglu_tfc_args(int role, uint32_t N, uint32_t K) {
+inline TfcLinearArgs swiglu_tfc_args(int role, uint32_t N, uint32_t K, uint32_t qscheme = 0u) {
     const TfcLinearSpec s = swiglu_tfc_spec(role);
     TfcLinearArgs out;
     out.fn = s.fn;
     out.u32.push_back({fc::FC_DIM_N, N});
     if (s.needs_k) out.u32.push_back({fc::FC_DIM_K, K});
+    if (qscheme != 0u && s.needs_k) out.u32.push_back({fc::FC_QUANT_SCHEME, qscheme});
     if (s.has_a16) out.b.push_back({fc::FC_ALIGNED16, s.a16});
     return out;
 }
 
-inline TfcLinearArgs linear_tfc_args(int role, uint32_t N, uint32_t K, bool a16) {
+inline TfcLinearArgs linear_tfc_args(int role, uint32_t N, uint32_t K, bool a16, uint32_t qscheme = 0u) {
     const TfcLinearSpec s = linear_tfc_spec(role, K, a16);
     TfcLinearArgs out;
     out.fn = s.fn;
     out.u32.push_back({fc::FC_DIM_N, N});
     if (s.needs_k) out.u32.push_back({fc::FC_DIM_K, K});
+    if (qscheme != 0u && s.needs_k) out.u32.push_back({fc::FC_QUANT_SCHEME, qscheme});
     if (s.has_sk)  out.u32.push_back({fc::FC_SPLIT_K, s.sk});
     if (s.has_a16) out.b.push_back({fc::FC_ALIGNED16, s.a16});
     return out;

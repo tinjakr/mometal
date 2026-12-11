@@ -40,7 +40,8 @@ struct QsaWeights {
     Q4W proj, proj_k;
     mi::TensorView q_ln, k_ln;
 };
-QsaWeights load_qsa(const mi::SafetensorsStore& st, const std::string& prefix, const QsaDims& d);
+QsaWeights load_qsa(const mi::SafetensorsStore& st, const std::string& prefix, const QsaDims& d,
+                    const mi::QuantConfigMap* qcfg = nullptr);
 
 // Position / 3D M-RoPE parameters for Qwen4 attention and QSA indexer prep.
 struct RopeArgs {

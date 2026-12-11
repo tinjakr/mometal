@@ -37,6 +37,24 @@ namespace fs = std::filesystem;
 
 namespace mi {
 
+#ifdef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
+
+AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_models_dir,
+                                 const std::string& tag, int num_layers,
+                                 uint32_t hidden_size, uint32_t intermediate_size,
+                                 bool manifest_only) {
+    (void)ctx;
+    (void)ane_models_dir;
+    (void)tag;
+    (void)hidden_size;
+    (void)intermediate_size;
+    (void)manifest_only;
+    if (num_layers > 0) layers_.resize(static_cast<size_t>(num_layers));
+    shared_count_ = 0;
+}
+
+#else
+
 namespace {
 
 constexpr uint32_t LUT4_BYTES = 64u;
@@ -1810,6 +1828,8 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                      manifest_hit_all ? ", manifest" : "", load_time_ms_);
     }
 }
+
+#endif
 
 AneShareManager::~AneShareManager() {
     // Each hwx_buf's deallocator block owns its MmapRegion, so releasing the buffer unmaps the file.

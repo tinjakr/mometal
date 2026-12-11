@@ -21,36 +21,81 @@
 #include <stdexcept>
 #include <string>
 
+#include "quant_spec.hpp"
 #include "safetensors.hpp"
 
 namespace q4m {
 
-// w uint32 [out, in / 8], scales and biases bf16 [out, in / 64]; stacked experts add a leading dimension E to all three.
+// Quantized (MLX affine 3/4/5/6/8-bit, group_size 32/64/128) or unquantized (BF16/F16) linear weight.
+// Stacked MoE experts add a leading dimension E to w, s, b.
 struct Q4W {
     mi::TensorView w, s, b;
     uint32_t out = 0, in = 0;
     uint32_t experts = 0;   // 0 for a plain matrix
-    mi::TensorView tile;    // optional lane-interleaved Tile288 view from TileQ4Cache
+    mi::TensorView tile;    // optional lane-interleaved Tile288 view from TileQ4Cache (Q4_G64 only)
+    mi::QuantSpec qspec = mi::QuantSpec::q4_g64();
+
+    uint32_t scheme_code() const noexcept { return qspec.scheme_code(); }
+    bool is_q4_g64() const noexcept { return qspec.is_q4_g64(); }
+    size_t row_bytes() const noexcept { return qspec.row_bytes(in); }
+    size_t scale_row_bytes() const noexcept { return qspec.scale_row_bytes(in); }
 };
 
-inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix) {
+inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix,
+                    const mi::QuantConfigMap* qcfg = nullptr, uint32_t expected_in = 0u) {
     Q4W q;
     q.w = st.get(prefix + ".weight");
+    const auto& sh = q.w.shape;
+    if (sh.size() != 2 && sh.size() != 3) {
+        throw std::runtime_error(prefix + ".weight: expected a 2-D or 3-D weight tensor");
+    }
+
+    // Unquantized BF16 / F16 weight tensor (no .scales/.biases)
+    if (!st.has(prefix + ".scales") && (q.w.dtype == mi::DType::BF16 || q.w.dtype == mi::DType::F16)) {
+        if (sh.size() == 2) {
+            q.out = static_cast<uint32_t>(sh[0]);
+            q.in  = static_cast<uint32_t>(sh[1]);
+        } else {
+            q.experts = static_cast<uint32_t>(sh[0]);
+            q.out     = static_cast<uint32_t>(sh[1]);
+            q.in      = static_cast<uint32_t>(sh[2]);
+        }
+        if (expected_in != 0u && q.in != expected_in) {
+            throw std::runtime_error(prefix + ": unquantized weight in_dim mismatch");
+        }
+        q.qspec = (q.w.dtype == mi::DType::BF16) ? mi::QuantSpec::bf16() : mi::QuantSpec::f16();
+        // Bind valid non-nil buffers to s/b slots (unused by unquantized shader branch).
+        q.s = q.w;
+        q.b = q.w;
+        return q;
+    }
+
     q.s = st.get(prefix + ".scales");
     q.b = st.get(prefix + ".biases");
-    const auto& sh = q.w.shape;
+    if (q.w.dtype != mi::DType::U32) {
+        throw std::runtime_error(prefix + ".weight: expected U32 packed affine weight");
+    }
+    if (q.s.shape.size() != sh.size() || q.b.shape != q.s.shape) {
+        throw std::runtime_error(prefix + ": scales/biases shape rank mismatch");
+    }
+    int64_t w_words = 0, scale_groups = 0;
     if (sh.size() == 2) {
         q.out = static_cast<uint32_t>(sh[0]);
-        q.in = static_cast<uint32_t>(sh[1] * 8);
-    } else if (sh.size() == 3) {
+        w_words = sh[1];
+        scale_groups = q.s.shape[1];
+    } else {
         q.experts = static_cast<uint32_t>(sh[0]);
         q.out = static_cast<uint32_t>(sh[1]);
-        q.in = static_cast<uint32_t>(sh[2] * 8);
-    } else {
-        throw std::runtime_error(prefix + ".weight: expected a 2-D or 3-D packed 4-bit weight");
+        w_words = sh[2];
+        scale_groups = q.s.shape[2];
     }
-    if (q.in % 64 != 0 || q.s.shape.back() * 64 != static_cast<int64_t>(q.in)) {
-        throw std::runtime_error(prefix + ": scales do not match group size 64");
+
+    static const mi::QuantConfigMap kDefaultQcfg{};
+    const mi::QuantConfigMap& active_cfg = qcfg ? *qcfg : kDefaultQcfg;
+    q.in = active_cfg.resolve_in_dim(prefix, w_words, scale_groups, expected_in, &q.qspec);
+    if ((q.in % q.qspec.group_size) != 0u || (q.in % 32u) != 0u) {
+        throw std::runtime_error(prefix + ": logical in_dim=" + std::to_string(q.in) +
+                                 " incompatible with " + q.qspec.describe());
     }
     return q;
 }
@@ -74,7 +119,8 @@ struct HcWeights {
     Q4W down;              // input_mix_weight_down: [R + HC, HC * D] (block inject merged in), [R, HC * D] for the final mixer
     Q4W up;                // input_mix_weight_up: [HC * D, R]
 };
-HcWeights load_hc(const mi::SafetensorsStore& st, const std::string& prefix);   // e.g. "model.layers.3.attn_hyper_connection"
+HcWeights load_hc(const mi::SafetensorsStore& st, const std::string& prefix,
+                  const mi::QuantConfigMap* qcfg = nullptr, uint32_t expected_r = 0u);   // e.g. "model.layers.3.attn_hyper_connection"
 
 class HyperConn {
 public:
@@ -158,7 +204,8 @@ struct MoeWeights {
     Q4W sh_gate, sh_up, sh_down;    // mlp.shared_expert.{gate,up,down}_proj: [SI, D], [SI, D], [D, SI]
     Q4W sh_router;                  // mlp.shared_expert_gate: [1, D]
 };
-MoeWeights load_moe(const mi::SafetensorsStore& st, const std::string& prefix);   // e.g. "model.layers.3.mlp"
+MoeWeights load_moe(const mi::SafetensorsStore& st, const std::string& prefix,
+                    const mi::QuantConfigMap* qcfg = nullptr);   // e.g. "model.layers.3.mlp"
 
 class Moe {
 public:
@@ -179,6 +226,7 @@ public:
     // encode() for M <= 8 followed by HyperConn::encode_inject(h, y, inject), in three dispatches (the inject is the
     // epilogue of the last one; y is written too). Returns false and records nothing when M > 8.
     bool encode_inject(id<MTLComputeCommandEncoder> enc, const MoeWeights& w, id x, id y, id h, id inject, uint32_t M);
+    bool metal4_nax_active() const noexcept;
 
 private:
     struct Impl;   // defined in the part's .mm; the header stays fixed
@@ -206,7 +254,10 @@ public:
     // Opens the 16 n-gram tables (model.layers.<layer>.ple.ple_embedding.ngram_embedding.<h>) as CPU mmap readers, so
     // they are never wired into GPU memory, and the rest of the layer's weights from st.
     void init(id<MTLDevice> dev, const std::string& model_dir, const mi::SafetensorsStore& st, const PleConfig& c,
-              const Dims& d);
+              const Dims& d, const mi::QuantConfigMap* qcfg = nullptr);
+    mi::QuantSpec key_quant_spec() const;
+    mi::QuantSpec val_quant_spec() const;
+    mi::QuantSpec table_quant_spec() const;
     void reset();   // a new sequence: the token history reads as EOS and the conv state is zero
     // CPU: hashes the n-grams of the next M tokens, reads and dequantizes their table rows into a shared buffer, and
     // advances the token history. Call before encode for the same M tokens.

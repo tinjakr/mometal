@@ -9,11 +9,13 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#ifndef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
 #include <dlfcn.h>
+#include <objc/message.h>
+#endif
 #include <fstream>
 #include <limits>
 #include <memory>
-#include <objc/message.h>
 #include <stdexcept>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -64,6 +66,11 @@ std::string ane_ns_ex_str(id ex) {
 }
 
 std::string detect_ane_arch() {
+#ifdef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
+    // Public-frameworks-only build (Mac App Store safe): exclude all PrivateFrameworks/ANE probing
+    // so callers treat ANE as unavailable and fall back cleanly to GPU-only execution.
+    return "";
+#else
     static const std::string cached = []() -> std::string {
         std::string arch;
         @autoreleasepool {
@@ -99,6 +106,7 @@ std::string detect_ane_arch() {
         return "";
     }();
     return cached;
+#endif
 }
 
 AneIoPlane create_ane_io_plane(id device, int seq_rows, int channels, bool conv4d,

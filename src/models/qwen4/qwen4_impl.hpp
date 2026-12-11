@@ -94,7 +94,7 @@ inline void barrier(id<MTLComputeCommandEncoder> enc) {
 }
 
 inline mi::blocks::Q4MatRef as_q4_ref(const Q4W& w) noexcept {
-    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, w.tile};
+    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, w.tile, w.scheme_code()};
 }
 
 inline bool aligned16(const Q4W& w) {
@@ -173,6 +173,7 @@ struct Qwen4Model::Impl {
     std::vector<id> res_allocs;           // non-slab buffers registered in ctx.residency_set()
     std::vector<id> resident_slab_bufs;   // paged KV/bkeys slab buffers registered in ctx.residency_set()
     ModelInfo info;
+    QuantConfigMap qcfg;
     q4m::Dims dims;
     q4m::BranchDims bd;
     int ctx_limit = 2048;
@@ -337,10 +338,11 @@ struct Qwen4Model::Impl {
                     continue;
                 }
             }
-            mi::state_bank::mark_buffer_volatile(s.state_buf);
         }
-        const uint8_t lvl = pending_pressure_shed.exchange(0u, std::memory_order_acq_rel);
-        if (lvl >= static_cast<uint8_t>(MemoryPressureLevel::CRITICAL)) {
+        const uint8_t shed_lvl = pending_pressure_shed.exchange(0u, std::memory_order_acq_rel);
+        const uint8_t cur_lvl = static_cast<uint8_t>(MemoryGovernor::instance().pressure());
+        const MemoryPressureLevel eff_pressure = static_cast<MemoryPressureLevel>(std::max(shed_lvl, cur_lvl));
+        if (eff_pressure >= MemoryPressureLevel::CRITICAL) {
             for (auto& s : ram_snapshots) {
                 if (!s.valid || s.pin_priority >= 2) continue;
                 if (s.save_cb != nil) {
@@ -352,6 +354,14 @@ struct Qwen4Model::Impl {
                 mtp_pool.release_pages(s.mtp_page_slots);
                 s.valid = false;
             }
+        }
+        const size_t hot_keep = mi::state_bank::hot_nonvolatile_snapshot_budget(
+            ctx.recommended_max_working_set_size(), eff_pressure, ram_snapshots.size());
+        const auto to_demote = mi::state_bank::select_volatile_demotion_indices(
+            ram_snapshots, hot_keep,
+            [](const RamSnapshot& s) { return s.valid && s.state_buf != nil && s.save_cb == nil; });
+        for (size_t idx : to_demote) {
+            mi::state_bank::mark_buffer_volatile(ram_snapshots[idx].state_buf);
         }
     }
 

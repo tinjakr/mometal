@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace q4m {
@@ -145,12 +146,14 @@ int64_t numel(const mi::TensorView& t) { return t.numel(); }
 
 }  // namespace
 
-HcWeights load_hc(const mi::SafetensorsStore& st, const std::string& prefix) {
+HcWeights load_hc(const mi::SafetensorsStore& st, const std::string& prefix,
+                  const mi::QuantConfigMap* qcfg, uint32_t expected_r) {
     HcWeights w;
     w.norm = st.get(prefix + ".hc_norm.weight");
-    w.down = load_q4w(st, prefix + ".input_mix_weight_down");
-    w.up = load_q4w(st, prefix + ".input_mix_weight_up");
     if (w.norm.dtype != mi::DType::BF16) throw std::runtime_error(prefix + ".hc_norm.weight: expected bf16");
+    const uint32_t expected_k = static_cast<uint32_t>(numel(w.norm));
+    w.down = load_q4w(st, prefix + ".input_mix_weight_down", qcfg, expected_k);
+    w.up = load_q4w(st, prefix + ".input_mix_weight_up", qcfg, expected_r);
     if (w.down.experts != 0 || w.up.experts != 0) throw std::runtime_error(prefix + ": expected 2-D mix weights");
     if (numel(w.norm) != static_cast<int64_t>(w.down.in) || w.up.out != w.down.in || w.up.in > w.down.out)
         throw std::runtime_error(prefix + ": hc_norm / input_mix_weight_down / input_mix_weight_up shapes disagree");
@@ -163,24 +166,81 @@ struct HyperConn::Impl {
     HcTune tune;
     uint32_t small_max = 2u;
     id<MTLDevice> dev = nil;
-    id<MTLComputePipelineState> pso[2][HC_COUNT] = {};   // [aligned]
+    id<MTLLibrary> lib = nil;
+    uint32_t hc_cap = 4u, ni_cap = 8u, up_ks = 4u;
+    id<MTLComputePipelineState> pso[2][HC_COUNT] = {};   // [aligned], Q4_G64 fast path
+    mutable std::unordered_map<uint64_t, id<MTLComputePipelineState>> dyn_pso;
     id<MTLBuffer> a = nil, rinv = nil, n = nil, part = nil, inj_dummy = nil;
 
-    void dispatch(id<MTLComputeCommandEncoder> enc, int role, bool aligned, uint32_t M) const {
+    id<MTLComputePipelineState> get_pso(int role, bool al, uint32_t qs) const {
+        if (qs == 0u || role == HC_TILE || role == HC_INJECT || role == HC_REDUCE ||
+            role == HC_NORM_F || role == HC_NORM_M8 || role == HC_NORM_CI8 ||
+            role == HC_DOWN_T288_C8 || role == HC_DOWN_T288_F8 || role == HC_UP_T288_M8) {
+            return pso[al ? 1 : 0][role];
+        }
+        const uint64_t key = (uint64_t(qs) << 16u) | (uint64_t(al ? 1u : 0u) << 8u) | uint64_t(role);
+        auto it = dyn_pso.find(key);
+        if (it != dyn_pso.end()) return it->second;
+
+        const std::string hc_sfx = "_hc" + std::to_string(hc_cap);
+        const std::vector<std::pair<uint32_t, uint32_t>> u32_all = {
+            {mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC},
+            {mi::fc::FC_DIM_N, d.R}, {mi::fc::FC_QUANT_SCHEME, qs}
+        };
+        const std::vector<std::pair<uint32_t, bool>> b_al = {{mi::fc::FC_ALIGNED16, al}};
+        id<MTLComputePipelineState> p = nil;
+        if (role >= HC_DOWNV_C1 && role <= HC_DOWNV_C4) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_downv_c" + std::to_string(role - HC_DOWNV_C1 + 1), u32_all, b_al, 0x7u);
+        } else if (role >= HC_DOWNV_F1 && role <= HC_DOWNV_F4) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_downv_f" + std::to_string(role - HC_DOWNV_F1 + 1), u32_all, b_al, 0x7u);
+        } else if (role >= HC_UPV1 && role <= HC_UPV4) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_upv_m" + std::to_string(role - HC_UPV1 + 1) + hc_sfx, u32_all, b_al, 0x7u);
+        } else if (role == HC_NORM_C) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_c_ni" + std::to_string(ni_cap), u32_all, {}, 0x1Eu);
+        } else if (role == HC_NORM_CI) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_norm_ci_ni" + std::to_string(ni_cap), u32_all, {}, 0x1Eu);
+        } else if (role == HC_DOWN_MM_S) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_down_mm_s", u32_all, b_al, 0x7u);
+        } else if (role == HC_UP_MM_S) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_up_mm_s" + hc_sfx, u32_all, b_al, 0x7u);
+        } else if (role == HC_DOWN_T) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_down_t", u32_all, b_al, 0x7u);
+        } else if (role == HC_UP_T) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_up_t", u32_all, b_al, 0x7u);
+        } else if (role == HC_DOWN_C8) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_down_m8", u32_all,
+                                {{mi::fc::FC_ALIGNED16, al}, {mi::fc::FC_ADD_RESIDUAL, true}}, 0x7u);
+        } else if (role == HC_DOWN_F8) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_down_m8", u32_all,
+                                {{mi::fc::FC_ALIGNED16, al}, {mi::fc::FC_ADD_RESIDUAL, false}}, 0x7u);
+        } else if (role == HC_UP_M8) {
+            p = hc_tfc_pipeline(dev, lib, "tfc_hc_up_m8_ks" + std::to_string(up_ks) + hc_sfx, u32_all, b_al, 0x7u);
+        } else {
+            return pso[al ? 1 : 0][role];
+        }
+        const HcGrid g = hc_grid(role, shape, tune, 1);
+        if (p == nil || [p maxTotalThreadsPerThreadgroup] < g.threads) {
+            throw std::runtime_error("HyperConn: dynamic quant pipeline failed threadgroup size check");
+        }
+        dyn_pso.emplace(key, p);
+        return p;
+    }
+
+    void dispatch(id<MTLComputeCommandEncoder> enc, int role, bool aligned, uint32_t M, uint32_t qs = 0u) const {
         const HcGrid g = hc_grid(role, shape, tune, M);
-        [enc setComputePipelineState:pso[aligned ? 1 : 0][role]];
+        [enc setComputePipelineState:get_pso(role, aligned, qs)];
         [enc dispatchThreadgroups:MTLSizeMake(g.x, g.y, g.z) threadsPerThreadgroup:MTLSizeMake(g.threads, 1, 1)];
     }
-    void dispatch_pass(mi::ComputePass& pass, int role, bool aligned, uint32_t M) const {
+    void dispatch_pass(mi::ComputePass& pass, int role, bool aligned, uint32_t M, uint32_t qs = 0u) const {
         const HcGrid g = hc_grid(role, shape, tune, M);
-        pass.set_pipeline(pso[aligned ? 1 : 0][role]);
+        pass.set_pipeline(get_pso(role, aligned, qs));
         pass.dispatch(MTLSizeMake(g.x, g.y, g.z), MTLSizeMake(g.threads, 1, 1));
     }
     static void barrier(id<MTLComputeCommandEncoder> enc) {
         if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
     static bool aligned(const Q4W& q) {
-        return (q.w.offset % 16u) == 0u;
+        return (q.w.offset % 16u) == 0u && (q.qspec.row_bytes(q.in) % 16u) == 0u;
     }
     void check(const HcWeights& w, bool combine, uint32_t M) const {
         const uint32_t K = d.HC * d.D;
@@ -197,6 +257,7 @@ struct HyperConn::Impl {
         mi::ComputePass pass(enc, enc.dispatchType == MTLDispatchTypeConcurrent);
         const uint32_t K = d.HC * d.D;
         const bool al_d = aligned(w.down), al_u = aligned(w.up);
+        const uint32_t qs_d = w.down.scheme_code(), qs_u = w.up.scheme_code();
         id<MTLBuffer> inj = combine ? inject : inj_dummy;
         if (M <= small_max) {
             for (uint32_t m0 = 0; m0 < M; m0 += HC_MAX_MR) {
@@ -206,16 +267,17 @@ struct HyperConn::Impl {
                 const size_t i_off = combine ? static_cast<size_t>(m0) * d.HC * 4u : 0u;
                 pass.bind_buffers({w.down.w, w.down.s, w.down.b, {h, h_off}, w.norm, a, rinv, {inj, i_off}});
                 pass.set_bytes(d.eps, 8);
-                dispatch_pass(pass, down, al_d, mr);
+                dispatch_pass(pass, down, al_d, mr, qs_d);
                 pass.barrier();
                 pass.bind_buffers({w.up.w, w.up.s, w.up.b, a, {h, h_off}, w.norm, rinv, {x, static_cast<size_t>(m0) * d.D * 2u}});
-                dispatch_pass(pass, HC_UPV1 + static_cast<int>(mr - 1), al_u, mr);
+                dispatch_pass(pass, HC_UPV1 + static_cast<int>(mr - 1), al_u, mr, qs_u);
                 if (m0 + mr < M) pass.barrier();
             }
             return;
         }
         if (M <= 8u) {
-            if (y_inj == nil && w.down.tile.valid() && w.up.tile.valid() &&
+            if (y_inj == nil && w.down.is_q4_g64() && w.up.is_q4_g64() &&
+                w.down.tile.valid() && w.up.tile.valid() &&
                 pso[0][HC_DOWN_T288_C8] != nil && pso[0][HC_UP_T288_M8] != nil) {
                 pass.bind_buffers({w.down.tile, h, w.norm, a, inj, rinv});
                 pass.set_bytes(M, 6);
@@ -234,11 +296,11 @@ struct HyperConn::Impl {
             pass.barrier();
             pass.bind_buffers({w.down.w, w.down.s, w.down.b, n, a, inj});
             pass.set_bytes(M, 6);
-            dispatch_pass(pass, combine ? HC_DOWN_C8 : HC_DOWN_F8, al_d, M);
+            dispatch_pass(pass, combine ? HC_DOWN_C8 : HC_DOWN_F8, al_d, M, qs_d);
             pass.barrier();
             pass.bind_buffers({w.up.w, w.up.s, w.up.b, a, n, x});
             pass.set_bytes(M, 6);
-            dispatch_pass(pass, HC_UP_M8, al_u, M);
+            dispatch_pass(pass, HC_UP_M8, al_u, M, qs_u);
             return;
         }
         const bool small = hc_mm_small(tune, M);
@@ -246,12 +308,12 @@ struct HyperConn::Impl {
         pass.bind_buffers({h, w.norm, w.down.w, w.down.s, w.down.b, n, rinv, inj});
         pass.set_bytes(d.eps, 8);
         if (y_inj != nil) pass.bind_buffers({y_inj}, 9);
-        dispatch_pass(pass, y_inj != nil ? HC_NORM_CI : (combine ? HC_NORM_C : HC_NORM_F), false, M);
+        dispatch_pass(pass, y_inj != nil ? HC_NORM_CI : (combine ? HC_NORM_C : HC_NORM_F), false, M, qs_d);
         pass.barrier();
         pass.bind_buffers({w.down.w, w.down.s, w.down.b, n, a});
         pass.set_bytes(M, 5);
         pass.bind_buffers({part}, 6);
-        dispatch_pass(pass, small ? HC_DOWN_MM_S : HC_DOWN_T, al_d, M);
+        dispatch_pass(pass, small ? HC_DOWN_MM_S : HC_DOWN_T, al_d, M, qs_d);
         pass.barrier();
         if (sk > 1u) {
             const uint32_t msk[2] = {M, sk};
@@ -263,11 +325,11 @@ struct HyperConn::Impl {
         if (small) {
             pass.bind_buffers({w.up.w, w.up.s, w.up.b, a, h, w.norm, rinv, x});
             pass.set_bytes(M, 8);
-            dispatch_pass(pass, HC_UP_MM_S, al_u, M);
+            dispatch_pass(pass, HC_UP_MM_S, al_u, M, qs_u);
         } else {
             pass.bind_buffers({w.up.w, w.up.s, w.up.b, a, n, x});
             pass.set_bytes(M, 6);
-            dispatch_pass(pass, HC_UP_T, al_u, M);
+            dispatch_pass(pass, HC_UP_T, al_u, M, qs_u);
         }
     }
 };
@@ -286,6 +348,7 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
     @autoreleasepool {
         id<MTLLibrary> lib = (id<MTLLibrary>)mi::MetalContext::load_embedded_library(dev, "tfc_hc_ple_m30.metallib");
         if (lib == nil) throw std::runtime_error("HyperConn::init: embedded tfc_hc_ple_m30.metallib unavailable");
+        I.lib = lib;
 
         const uint32_t hc_cap = (d.HC <= 4u) ? 4u : 8u;
         const std::string hc_sfx = "_hc" + std::to_string(hc_cap);
@@ -294,6 +357,9 @@ void HyperConn::init(id<MTLDevice> dev, const Dims& d) {
         const uint32_t ni8 = d.D / 1024u;
         const uint32_t ni8_cap = (ni8 <= 2u) ? 2u : ((ni8 <= 4u) ? 4u : 8u);
         const uint32_t up_ks = std::min<uint32_t>(d.R / 64u, 8u);
+        I.hc_cap = hc_cap;
+        I.ni_cap = ni_cap;
+        I.up_ks = up_ks;
         const std::vector<std::pair<uint32_t, uint32_t>> u32_dhc = {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC}};
         const std::vector<std::pair<uint32_t, uint32_t>> u32_all = {{mi::fc::FC_DIM_D, d.D}, {mi::fc::FC_HC_BRANCHES, d.HC}, {mi::fc::FC_DIM_N, d.R}};
         const std::vector<std::pair<uint32_t, uint32_t>> u32_red = {{mi::fc::FC_HC_BRANCHES, d.HC}, {mi::fc::FC_DIM_N, d.R}};

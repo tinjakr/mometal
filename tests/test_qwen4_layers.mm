@@ -48,6 +48,7 @@ Moe::Moe() {}
 Moe::~Moe() {}
 void Moe::init(id<MTLDevice>, const Dims&) { no_part(); }
 void Moe::encode(id<MTLComputeCommandEncoder>, const MoeWeights&, id, id, uint32_t) { no_part(); }
+bool Moe::metal4_nax_active() const noexcept { return false; }
 Ple::Ple() {}
 Ple::~Ple() {}
 void Ple::init(id<MTLDevice>, const std::string&, const mi::SafetensorsStore&, const PleConfig&, const Dims&) {

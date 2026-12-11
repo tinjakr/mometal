@@ -37,6 +37,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
                                  const Sampler* compact_sampler,
                                  const float* const* vis_ptrs, const int* pos3d_host,
                                  id pos3d_buf, size_t pos3d_off, int end_rope_delta) {
+  @autoreleasepool {
     const auto tc0 = std::chrono::steady_clock::now();
     const uint32_t D = dims.D, HC = dims.HC;
     const bool dumping = !dump.dir.empty() && !verify;
@@ -399,6 +400,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     if (profiling) prof_ms[(mtp.on || (df.on && !verify && df_cap_n > 0u)) ? kProfMtp : kProfHead] += q4m::cb_gpu_ms(cb);
     mtp_after(last, verify);
     if (dumping) dump_files(tokens, M);
+  }
 }
 
 
@@ -436,6 +438,7 @@ void Qwen4Model::Impl::dump_alloc(uint32_t M) {
 void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, bool last, double* gpu_ms,
                                 const float* const* vis_ptrs, const int* pos3d_host,
                                 id pos3d_buf, size_t pos3d_off, int end_rope_delta) {
+  @autoreleasepool {
     q4m::AneProj& A = *ane;
     const uint32_t D = dims.D, HC = dims.HC;
     const bool dumping = !dump.dir.empty();
@@ -804,6 +807,7 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
     }
     mtp_after(last, false);
     if (dumping) dump_files(tokens, MA + MB);
+  }
 }
 
 // Three chunks (M0, M1, M2) interleaved across two phases per layer: Phase A runs branch_core on GPU and hands core_out
@@ -813,6 +817,7 @@ void Qwen4Model::Impl::run_pair(const int* tokens, uint32_t MA, uint32_t MB, boo
 void Qwen4Model::Impl::run_triple(const int* tokens, uint32_t M0, uint32_t M1, uint32_t M2, bool last, double* gpu_ms,
                                   const float* const* vis_ptrs, const int* pos3d_host,
                                   id pos3d_buf, size_t pos3d_off, int end_rope_delta) {
+  @autoreleasepool {
     q4m::AneProj& A = *ane;
     const uint32_t R = static_cast<uint32_t>(A.rows());
     const uint32_t D = dims.D, HC = dims.HC, V = static_cast<uint32_t>(info.vocab_size);
@@ -1213,6 +1218,7 @@ void Qwen4Model::Impl::run_triple(const int* tokens, uint32_t M0, uint32_t M1, u
     }
     mtp_after(last, false);
     if (dumping) dump_files(tokens, M0 + M1 + M2);
+  }
 }
 
 

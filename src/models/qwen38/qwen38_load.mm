@@ -36,6 +36,10 @@ static inline uint64_t estimate_model_safetensors_bytes(const std::string& model
 }
 
 static inline bool can_access_aned_cache(int* out_errno = nullptr) {
+#ifdef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
+    if (out_errno) *out_errno = EPERM;
+    return false;
+#else
     if (const char* sim = std::getenv("MOMETAL_SIMULATE_SIP"); sim && std::strcmp(sim, "1") == 0) {
         if (out_errno) *out_errno = EPERM;
         return false;
@@ -46,6 +50,7 @@ static inline bool can_access_aned_cache(int* out_errno = nullptr) {
     }
     if (out_errno) *out_errno = errno;
     return false;
+#endif
 }
 
 static std::string resolve_auto_dflash_dir(const std::string& model_dir, int hidden_size, int vocab_size, int num_layers) {
@@ -469,6 +474,16 @@ void Qwen38Model::probe_metal4_backend() {
 }
 
 void Qwen38Model::resolve_ane_pack(const std::string& model_dir, AneCtorState& st) {
+#ifdef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
+    (void)model_dir;
+    (void)can_access_aned_cache;
+    (void)estimate_model_safetensors_bytes;
+    (void)query_physical_ram_bytes;
+    st.resolved_ane.clear();
+    st.effective_tag.clear();
+    st.ane_share_layers = 0;
+    return;
+#else
     const std::string& ane_models_dir = st.ane_models_dir;
     const std::string& ane_tag = st.ane_tag;
     int& ane_share_layers = st.ane_share_layers;
@@ -611,6 +626,7 @@ void Qwen38Model::resolve_ane_pack(const std::string& model_dir, AneCtorState& s
     }
     st.resolved_ane = resolved_ane;
     st.effective_tag = effective_tag;
+#endif
 }
 
 void Qwen38Model::init_ane(const std::string& resolved_ane, const std::string& effective_tag, int ane_share_layers,

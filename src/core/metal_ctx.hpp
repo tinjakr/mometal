@@ -86,6 +86,16 @@ public:
     // back to compiling the corresponding .metal source when offline .metallib blobs are absent.
     static id load_embedded_library(id dev, const std::string& filename);
 
+    // Returns true when `dev` supports Metal 4.0 NAX (macOS 26+ Apple9/Apple10) and NAX is enabled
+    // (Apple10/M5 by default, or MOMETAL_FORCE_METAL4=1; disabled when MOMETAL_DISABLE_METAL4=1).
+    static bool device_metal4_nax_active(id dev);
+
+    // Loads an embedded offline-compiled Metal 4.0 .metallib (e.g. "m4_matmul_m40.metallib") backed by
+    // GlobalShaderCache + flock()-safe MTLBinaryArchive, falling back to MTLLanguageVersion4_0 source compile
+    // when MOMETAL_STRICT_MATH / MOMETAL_SHADER_OVERRIDE_DIR is set or the embedded blob is absent.
+    // Does not throw: returns nil when Metal 4 is unsupported or loading fails.
+    static id load_embedded_metal4_library(id dev, const std::string& filename);
+
     // Compiles in-memory Metal 3.0 source under `tag` and opens/creates an on-disk MTLBinaryArchive keyed by
     // (GPU, macOS build, tag, math mode, source SHA-256). Safe to call from worker threads.
     void load_shader_source(const std::string& tag, const std::string& source);
@@ -93,6 +103,9 @@ public:
     // Metal 4.0 shader loader (macOS 26.0+ and Apple9 or Apple10). Does not throw: returns false when
     // Metal 4 is unsupported, the shader is missing or the compile fails, so the caller can fall back to Metal 3.
     bool load_library_metal4(const std::string& tag, const std::string& path);
+
+    // Returns a previously loaded MTLLibrary under `tag`, or nil if not loaded.
+    id library(const std::string& tag) const;
 
     // Returns the cached compute pipeline state, or creates it through the library's MTLBinaryArchive.
     // A kernel with function constants is specialized with their defaults.

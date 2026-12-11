@@ -6,6 +6,7 @@
 #include "json.hpp"
 #include "lfm3.hpp"
 #include "metal_ctx.hpp"
+#include "quant_spec.hpp"
 #include "qwen38.hpp"
 #include "qwen4.hpp"
 #include "safetensors.hpp"
@@ -77,7 +78,22 @@ std::unique_ptr<Model> RuntimeContext::load_model(const ModelLoadConfig& cfg) {
         }
         const int q4_kv_bits = cfg.kv_bits_explicit ? cfg.kv_bits : 8;
         Qwen4AneConfig acfg;
-        const bool models_off = (cfg.ane_dir == "off" || cfg.ane_dir == "none");
+#ifdef MOMETAL_PUBLIC_FRAMEWORKS_ONLY
+        const bool models_off = true;
+#else
+        bool models_off = (cfg.ane_dir == "off" || cfg.ane_dir == "none");
+        if (!models_off) {
+            try {
+                const QuantConfigMap qcfg = QuantConfigMap::from_config_file(dir + "/config.json");
+                if (qcfg.loaded() && (!qcfg.default_spec().is_q4_g64() || qcfg.num_overrides() > 0u)) {
+                    models_off = true;
+                    std::fprintf(stderr,
+                                 "[mometal] Qwen4 dynamic/mixed-bit quantization active: running prefill on GPU-only\n");
+                }
+            } catch (...) {
+            }
+        }
+#endif
         if (cfg.ane_share_explicit && cfg.ane_share_layers > 0) {
             std::fprintf(stderr,
                          "[mometal] Note: Qwen4 has no single-copy --ane-share; it uses the separate-copy CoreML path "

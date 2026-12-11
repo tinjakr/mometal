@@ -54,6 +54,7 @@ set(MOMETAL_INCLUDE_DIRS
 # Plus an INTERFACE `mometal_core` alias so existing tests/tools linking `mometal_core` remain seamless.
 # ------------------------------------------------------------------------------
 add_library(mometal_host STATIC
+    src/core/quant_spec.cpp
     src/core/sampler.cpp
     src/text/tokenizer.cpp
     src/text/chat_templates.cpp
@@ -108,6 +109,10 @@ target_compile_definitions(mometal_runtime PUBLIC
 )
 
 option(MOMETAL_ENABLE_LTO "Enable ThinLTO in Release builds (AppleClang)" ON)
+option(MOMETAL_PUBLIC_FRAMEWORKS_ONLY "Exclude all Apple PrivateFrameworks dlopen calls (Mac App Store safe)" OFF)
+if(MOMETAL_PUBLIC_FRAMEWORKS_ONLY)
+    target_compile_definitions(mometal_host PUBLIC MOMETAL_PUBLIC_FRAMEWORKS_ONLY=1)
+endif()
 
 # Optimization, warnings and ARC shared by every target in this file.
 function(mometal_target_defaults TARGET)
@@ -393,6 +398,14 @@ if(BUILD_TESTING)
     target_compile_options(test_v2_invariants PRIVATE -Werror)
     add_test(NAME test_v2_invariants COMMAND test_v2_invariants)
 
+    # Pure-CPU dynamic/mixed-bit affine quantization tests + reference checkpoint dry-load (links ONLY mometal_host).
+    add_executable(test_dynamic_quant_cpu tests/test_dynamic_quant_cpu.cpp)
+    target_link_libraries(test_dynamic_quant_cpu PRIVATE mometal_host)
+    target_compile_definitions(test_dynamic_quant_cpu PRIVATE MOMETAL_REF_CONFIGS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/reference-configs")
+    mometal_target_defaults(test_dynamic_quant_cpu)
+    target_compile_options(test_dynamic_quant_cpu PRIVATE -Werror)
+    add_test(NAME test_dynamic_quant_cpu COMMAND test_dynamic_quant_cpu)
+
     # Phase 0 v2 GPU & hardware gates: archive stress, AGX occupancy, SIP fallback, zero-swap guard.
     add_executable(test_v2_gpu_gates tests/test_v2_gpu_gates.mm)
     target_link_libraries(test_v2_gpu_gates PRIVATE mometal_core)
@@ -412,6 +425,16 @@ if(BUILD_TESTING)
         add_dependencies(test_tfc_shaders mometal_shaders)
     endif()
     add_test(NAME test_tfc_shaders COMMAND test_tfc_shaders)
+
+    # Synthetic Metal 4.0 NAX dynamic-quant parity suite (dense linear, SwiGLU, LM head, routed+shared MoE).
+    add_executable(test_m4_dynamic_nax tests/test_m4_dynamic_nax.mm)
+    target_link_libraries(test_m4_dynamic_nax PRIVATE mometal_core)
+    mometal_target_defaults(test_m4_dynamic_nax)
+    target_compile_options(test_m4_dynamic_nax PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_m4_dynamic_nax mometal_shaders)
+    endif()
+    add_test(NAME test_m4_dynamic_nax COMMAND test_m4_dynamic_nax)
 
     # Kernel tests: compile the shaders from source and compare kernels with CPU references. No model weights.
     foreach(_test IN ITEMS test_kernels_core test_kernels_parity)
@@ -436,7 +459,7 @@ if(BUILD_TESTING)
     # The MoE test compiles src/models/qwen4/qwen4_moe.mm into itself to read the block's intermediate buffers.
     add_executable(test_qwen4_moe tests/test_qwen4_moe.mm src/core/safetensors.mm src/core/metal_ctx.mm)
     target_include_directories(test_qwen4_moe PRIVATE ${MOMETAL_INCLUDE_DIRS})
-    target_link_libraries(test_qwen4_moe PRIVATE mometal_embedded_shaders "-framework Metal" "-framework Foundation")
+    target_link_libraries(test_qwen4_moe PRIVATE mometal_host mometal_embedded_shaders "-framework Metal" "-framework Foundation")
     mometal_target_defaults(test_qwen4_moe)
     target_compile_options(test_qwen4_moe PRIVATE -Werror)
     foreach(_test IN ITEMS test_qwen4_hc test_qwen4_moe test_qwen4_ple test_qwen4_layers test_qwen4_ane)
@@ -468,6 +491,17 @@ if(BUILD_TESTING)
     mometal_target_defaults(test_qwen4_loop)
     target_compile_options(test_qwen4_loop PRIVATE -Werror)
     add_test(NAME test_qwen4_loop COMMAND test_qwen4_loop)
+
+    # Qwen4 multimodal vision suite: vision tower prefix/2D-vs-5D parity, interleaved 3D M-RoPE parity
+    # across AttnExec / QSA / decode prep, and synthetic end-to-end Qwen4 multimodal forward/state tests.
+    add_executable(test_qwen4_vision tests/test_qwen4_vision.mm)
+    target_link_libraries(test_qwen4_vision PRIVATE mometal_core)
+    mometal_target_defaults(test_qwen4_vision)
+    target_compile_options(test_qwen4_vision PRIVATE -Werror)
+    if(TARGET mometal_shaders)
+        add_dependencies(test_qwen4_vision mometal_shaders)
+    endif()
+    add_test(NAME test_qwen4_vision COMMAND test_qwen4_vision)
 
     # Qwen4 end-to-end harness (not a test): prefill logits, teacher-forced and greedy decode, and perplexity on the full
     # model, written to files for comparison with mlx-lm. See the header of tests/qwen4_e2e.mm.
