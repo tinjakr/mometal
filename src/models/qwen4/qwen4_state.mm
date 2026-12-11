@@ -75,7 +75,7 @@ bool Qwen4Model::rewind_to(int target_pos) {
         reset();
         return true;
     }
-    if (static_cast<int>(I.token_history.size()) < target_pos) return false;
+    if (static_cast<int>(I.token_history.size()) <= target_pos) return false;
     std::vector<int> prefix(I.token_history.begin(), I.token_history.begin() + target_pos);
     std::vector<uint64_t> prefix_imgs;
     if (!I.active_image_hashes.empty() && has_vision()) {
@@ -96,8 +96,29 @@ bool Qwen4Model::rewind_to(int target_pos) {
         prefix_imgs.assign(I.active_image_hashes.begin(),
                            I.active_image_hashes.begin() + static_cast<ptrdiff_t>(img_count));
     }
+    // Verify an exact, non-purged RAM snapshot exists at `target_pos` before calling
+    // restore_best_ram_snapshot (which matches snapshots strictly shorter than target_tokens
+    // and would otherwise mutate state back to an earlier snapshot on miss).
+    auto invalidate_slot = [&I](Impl::RamSnapshot& s) {
+        mi::state_bank::discard_and_release_buffer(s.state_buf);
+        I.kv_pool.release_pages(s.page_slots);
+        I.mtp_pool.release_pages(s.mtp_page_slots);
+        s.valid = false;
+    };
+    bool has_exact = false;
+    for (auto& s : I.ram_snapshots) {
+        if (!s.valid || s.position != target_pos) continue;
+        if (s.tokens != prefix || s.image_hashes != prefix_imgs) continue;
+        if (!mi::state_bank::wait_and_pin_candidate(s.save_cb, s.state_buf, [&]() { invalidate_slot(s); })) {
+            continue;
+        }
+        has_exact = true;
+        break;
+    }
+    if (!has_exact) return false;
+    std::vector<int> target_with_next(I.token_history.begin(), I.token_history.begin() + target_pos + 1);
     std::vector<int> restored;
-    const int got = restore_best_ram_snapshot(prefix, restored, prefix_imgs);
+    const int got = restore_best_ram_snapshot(target_with_next, restored, prefix_imgs);
     return got == target_pos;
 }
 
