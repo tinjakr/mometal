@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Version `1.6.0`
 
 ### Lasta Native macOS Assistant (`tools/lasta/`)
 - **100% native Swift + C++20 macOS app (`build/Lasta.app` / `build/Lasta.dmg`):** Zero-Python, zero-Homebrew-runtime menu-bar assistant powered by `mometal` (auto-bundles Abseil dylibs into `Contents/Frameworks/` and optionally embeds `mometal` via `--bundle-mometal --dmg`).

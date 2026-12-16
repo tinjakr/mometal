@@ -6,7 +6,7 @@ if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment version" FORCE)
 endif()
 
-project(mometal VERSION 1.5.0 LANGUAGES C CXX OBJCXX ASM)
+project(mometal VERSION 1.6.0 LANGUAGES C CXX OBJCXX ASM)
 
 if(NOT APPLE)
     message(FATAL_ERROR "mometal requires macOS / Apple Silicon")

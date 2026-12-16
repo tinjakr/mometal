@@ -1,8 +1,8 @@
 class Mometal < Formula
   desc "Zero-dependency C++20/Metal/ANE inference engine for Apple Silicon"
   homepage "https://github.com/tinjakr/mometal"
-  url "https://github.com/tinjakr/mometal/releases/download/v1.5.0/mometal-1.5.0-macos-arm64.tar.gz"
-  version "1.5.0"
+  url "https://github.com/tinjakr/mometal/releases/download/v1.6.0/mometal-1.6.0-macos-arm64.tar.gz"
+  version "1.6.0"
   # Replace sha256 with the output of `python3 scripts/package_release.py` on release upload.
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"

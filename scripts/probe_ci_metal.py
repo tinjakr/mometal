@@ -178,13 +178,16 @@ def main(argv: list[str] | None = None) -> int:
     out: dict = {"metal": metal_info}
     failed = False
     if args.build_dir:
-        if metal_info.get("available"):
+        metal3_ok = bool(metal_info.get("families", {}).get("metal3"))
+        if metal_info.get("available") and metal3_ok:
             gpu_res = probe_gpu_ctests(pathlib.Path(args.build_dir).resolve())
             out["gpu_tests"] = gpu_res
             if metal_info.get("simdgroup_matmul_ok") and any(
                 v != "pass" and v != "not-built" for v in gpu_res.values()
             ):
                 failed = True
+        elif metal_info.get("available"):
+            out["gpu_tests"] = {"skipped": "metal3-unavailable-paravirtual"}
         else:
             out["gpu_tests"] = {"skipped": "metal-unavailable"}
     print(json.dumps(out, indent=2))
