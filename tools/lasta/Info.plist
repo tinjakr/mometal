@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.mometal.lasta.native</string>
+    <key>CFBundleName</key>
+    <string>Lasta Native</string>
+    <key>CFBundleVersion</key>
+    <string>2.0</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Lasta listens to your microphone when you trigger Push-to-Talk or Hands-Free Voice.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Lasta captures system audio locally for acoustic echo cancellation, audio Q&amp;A, and live captions.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Lasta captures your screen on demand when you ask it to see or interact with visible apps.</string>
+</dict>
+</plist>
