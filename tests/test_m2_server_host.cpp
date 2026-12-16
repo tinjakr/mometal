@@ -10,6 +10,7 @@
 #include "model.hpp"
 #include "output_fsm.hpp"
 #include "server.hpp"
+#include "stt.hpp"
 #include "tokenizer.hpp"
 
 #include <atomic>
@@ -163,7 +164,7 @@ struct HttpResp {
 
 HttpResp do_http(mi::Model& model, const mi::Tokenizer& tok, const mi::ServerConfig& cfg,
                  const std::string& method, const std::string& path, const std::string& body = {},
-                 const std::string& extra_headers = {}) {
+                 const std::string& extra_headers = {}, const std::string& content_type = "application/json") {
     int sv[2] = {-1, -1};
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return {};
     std::thread srv([&]() {
@@ -173,7 +174,7 @@ HttpResp do_http(mi::Model& model, const mi::Tokenizer& tok, const mi::ServerCon
     req << method << " " << path << " HTTP/1.1\r\nHost: 127.0.0.1:8089\r\nConnection: close\r\n";
     if (!extra_headers.empty()) req << extra_headers;
     if (!body.empty()) {
-        req << "Content-Type: application/json\r\nContent-Length: " << body.size() << "\r\n\r\n" << body;
+        req << "Content-Type: " << content_type << "\r\nContent-Length: " << body.size() << "\r\n\r\n" << body;
     } else {
         req << "\r\n";
     }
@@ -726,6 +727,189 @@ void test_host_contract(ScriptedModel& model, const mi::Tokenizer& tok) {
           "host_status_exposes_contract_fields", rs.body);
 }
 
+// 6. STT host tests: WAV decoder, multipart parser, CLI aliases/flags, and /v1/audio/transcriptions HTTP contract.
+class MockSttEngine final : public mi::SttEngine {
+public:
+    mi::SttResult transcribe(const mi::SttRequest& req) override {
+        mi::SttResult r;
+        r.text = "open chrome " + req.language + " " + req.transcript_mode;
+        r.language = req.language;
+        r.model_id = id_;
+        r.audio_seconds = static_cast<double>(req.pcm_16k.size()) / 16000.0;
+        r.total_ms = 12.5;
+        r.tokens = 4;
+        return r;
+    }
+    mi::SttResult transcribe_wav_bytes(const uint8_t* data, size_t len,
+                                       const std::string& language,
+                                       const std::string& transcript_mode,
+                                       int max_tokens) override {
+        mi::SttRequest req;
+        req.language = language;
+        req.transcript_mode = transcript_mode;
+        req.max_tokens = max_tokens;
+        std::string err;
+        if (!mi::decode_wav_to_16k_mono(data, len, req.pcm_16k, err)) {
+            throw std::runtime_error("WAV decode failed: " + err);
+        }
+        return transcribe(req);
+    }
+    const std::string& model_id() const override { return id_; }
+    const std::string& arch() const override { return arch_; }
+    double load_time_ms() const override { return 42.0; }
+    size_t weight_bytes() const override { return 1024u; }
+private:
+    std::string id_ = "cohere-transcribe-2.0-nano-8bit";
+    std::string arch_ = "cohere_asr_v2";
+};
+
+std::string build_pcm16_wav(uint32_t sample_rate, uint16_t channels, const std::vector<int16_t>& interleaved,
+                            bool add_junk_chunk = false) {
+    auto push_u16 = [](std::string& s, uint16_t v) {
+        s.push_back(static_cast<char>(v & 0xFFu));
+        s.push_back(static_cast<char>((v >> 8u) & 0xFFu));
+    };
+    auto push_u32 = [](std::string& s, uint32_t v) {
+        s.push_back(static_cast<char>(v & 0xFFu));
+        s.push_back(static_cast<char>((v >> 8u) & 0xFFu));
+        s.push_back(static_cast<char>((v >> 16u) & 0xFFu));
+        s.push_back(static_cast<char>((v >> 24u) & 0xFFu));
+    };
+    std::string chunks;
+    if (add_junk_chunk) {
+        chunks += "JUNK";
+        push_u32(chunks, 6u);
+        chunks.append(6u, '\0');
+    }
+    chunks += "fmt ";
+    push_u32(chunks, 16u);
+    push_u16(chunks, 1u); // PCM
+    push_u16(chunks, channels);
+    push_u32(chunks, sample_rate);
+    const uint16_t block_align = static_cast<uint16_t>(channels * 2u);
+    push_u32(chunks, sample_rate * block_align);
+    push_u16(chunks, block_align);
+    push_u16(chunks, 16u);
+
+    chunks += "data";
+    const uint32_t data_bytes = static_cast<uint32_t>(interleaved.size() * sizeof(int16_t));
+    push_u32(chunks, data_bytes);
+    for (int16_t smp : interleaved) {
+        push_u16(chunks, static_cast<uint16_t>(smp));
+    }
+
+    std::string wav = "RIFF";
+    push_u32(wav, static_cast<uint32_t>(4u + chunks.size()));
+    wav += "WAVE";
+    wav += chunks;
+    return wav;
+}
+
+void test_stt_host(ScriptedModel& model, const mi::Tokenizer& tok) {
+    // 1. WAV decode (16 kHz mono PCM16 + 48 kHz stereo with JUNK chunk + error cases)
+    {
+        std::vector<int16_t> samples = {0, 16384, -16384, 32767};
+        const std::string wav = build_pcm16_wav(16000u, 1u, samples);
+        std::vector<float> pcm;
+        std::string err;
+        check(mi::decode_wav_to_16k_mono(reinterpret_cast<const uint8_t*>(wav.data()), wav.size(), pcm, err) &&
+                  pcm.size() == 4u && std::fabs(pcm[1] - 0.5f) < 1e-4f && std::fabs(pcm[2] + 0.5f) < 1e-4f,
+              "stt_wav_decode_pcm16_16k", err);
+    }
+    {
+        std::vector<int16_t> stereo48(480 * 2, 0);
+        for (size_t i = 0; i < 480; ++i) {
+            stereo48[2 * i] = 16384;
+            stereo48[2 * i + 1] = 0;
+        }
+        const std::string wav = build_pcm16_wav(48000u, 2u, stereo48, /*add_junk_chunk=*/true);
+        std::vector<float> pcm;
+        std::string err;
+        check(mi::decode_wav_to_16k_mono(reinterpret_cast<const uint8_t*>(wav.data()), wav.size(), pcm, err) &&
+                  pcm.size() == 160u && std::fabs(pcm[80] - 0.25f) < 0.02f,
+              "stt_wav_decode_stereo_48k_resample_and_junk_skip", err);
+    }
+    {
+        const std::string bad = "NOTAWAVHEADER1234";
+        std::vector<float> pcm;
+        std::string err;
+        check(!mi::decode_wav_to_16k_mono(reinterpret_cast<const uint8_t*>(bad.data()), bad.size(), pcm, err),
+              "stt_wav_rejects_non_riff");
+    }
+
+    // 2. Multipart/form-data parser
+    {
+        const std::string body =
+            "--bound123\r\n"
+            "Content-Disposition: form-data; name=\"language\"\r\n\r\n"
+            "de\r\n"
+            "--bound123\r\n"
+            "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n"
+            "WAVDATA\r\n"
+            "--bound123--\r\n";
+        std::vector<mi::MultipartPart> parts;
+        std::string err;
+        check(mi::parse_multipart_form_data("multipart/form-data; boundary=\"bound123\"", body, parts, err) &&
+                  parts.size() == 2u && parts[0].name == "language" && parts[0].data == "de" &&
+                  parts[1].name == "file" && parts[1].filename == "clip.wav" && parts[1].data == "WAVDATA",
+              "stt_multipart_parses_quoted_boundary_and_parts", err);
+    }
+
+    // 3. Model aliases & CLI parsing
+    check(mi::expand_model_alias("cohere-transcribe-2-nano") == "mlx-community/cohere-transcribe-2.0-nano-8bit",
+          "stt_alias_cohere_nano");
+    check(mi::expand_model_alias("cohere-transcribe-2") == "mlx-community/cohere-transcribe-2.0-8bit",
+          "stt_alias_cohere_2");
+    {
+        mi::CliOptions cli;
+        cli.cmd = "transcribe";
+        const char* argv[] = {"mometal", "transcribe", "/tmp/clip.wav", "--language", "auto", "--mode", "verbatim", "--json"};
+        check(cli.parse_args(8, const_cast<char**>(argv)) && cli.stt_audio_path == "/tmp/clip.wav" &&
+                  cli.stt_language == "auto" && cli.stt_mode == "verbatim" && cli.json_output,
+              "stt_cli_transcribe_flags_accepted");
+    }
+
+    // 4. HTTP endpoints: 503 when disabled, 200 multipart + raw WAV + /health + /v1/models when enabled
+    mi::ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.model_id = "my-model";
+
+    const std::string wav = build_pcm16_wav(16000u, 1u, std::vector<int16_t>(1600, 1000));
+    auto r503 = do_http(model, tok, cfg, "POST", "/transcribe", wav, {}, "audio/wav");
+    check(r503.status == 503, "stt_http_returns_503_when_disabled", r503.body);
+
+    MockSttEngine mock_stt;
+    cfg.stt = &mock_stt;
+
+    auto rh = do_http(model, tok, cfg, "GET", "/health");
+    check(rh.status == 200 && rh.body.find("\"stt\":true") != std::string::npos &&
+              rh.body.find("\"stt_model\":\"cohere-transcribe-2.0-nano-8bit\"") != std::string::npos,
+          "stt_health_reports_enabled", rh.body);
+
+    auto rm = do_http(model, tok, cfg, "GET", "/v1/models");
+    check(rm.status == 200 && rm.body.find("cohere-transcribe-2.0-nano-8bit") != std::string::npos,
+          "stt_models_lists_stt_engine", rm.body);
+
+    const std::string mp_body =
+        "--lastabound\r\n"
+        "Content-Disposition: form-data; name=\"file\"; filename=\"utt.wav\"\r\n"
+        "Content-Type: audio/wav\r\n\r\n" +
+        wav +
+        "\r\n--lastabound\r\n"
+        "Content-Disposition: form-data; name=\"language\"\r\n\r\n"
+        "en\r\n"
+        "--lastabound--\r\n";
+    auto rmp = do_http(model, tok, cfg, "POST", "/v1/audio/transcriptions", mp_body, {},
+                       "multipart/form-data; boundary=lastabound");
+    check(rmp.status == 200 && rmp.body.find("\"text\":\"open chrome en clean\"") != std::string::npos,
+          "stt_http_multipart_transcribe_ok", rmp.body);
+
+    auto rraw = do_http(model, tok, cfg, "POST", "/transcribe", wav, {}, "audio/wav");
+    check(rraw.status == 200 && rraw.body.find("\"text\":\"open chrome auto clean\"") != std::string::npos,
+          "stt_http_raw_wav_transcribe_ok", rraw.body);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -747,6 +931,7 @@ int main(int argc, char** argv) {
     if (want("INJECT"))     test_inject(tok, id_im_start, id_im_end, id_eos);
     if (want("TOOL-STREAM")) test_tool_stream();
     if (want("HOST"))       test_host_contract(model, tok);
+    if (want("STT"))        test_stt_host(model, tok);
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -25,10 +25,12 @@ struct Cli : CliOptions {
     } tok_join_guard{tok_thread};
     std::unique_ptr<RuntimeContext> rt_ctx;
     std::unique_ptr<Model> model;
+    std::unique_ptr<SttEngine> stt;
 
     ModelLoadConfig make_load_config() const;
     int build_ane();
     int pull_cmd();
+    int transcribe_cmd();
     int doctor();
     int cache_cmd();
     int triage();

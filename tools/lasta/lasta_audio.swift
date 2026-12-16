@@ -206,9 +206,57 @@ func readOutputRouteInfo() -> OutputRouteInfo? {
     )
 }
 
-/// Clamshell-aware, 3.5mm-'emic'-safe, AirPods-A2DP-preserving mic selector.
+/// Thread-safe user preferences for microphone routing and local STT model selection.
+final class LastaAudioPrefs: @unchecked Sendable {
+    static let shared = LastaAudioPrefs()
+    private static let kPreferDefaultMicKey = "LastaPreferSystemDefaultMic"
+    private static let kSttModelKey = "LastaSttModel"
+
+    private let lock = NSLock()
+    private var _preferSystemDefaultMic: Bool
+    private var _sttModel: String
+
+    private init() {
+        let env = ProcessInfo.processInfo.environment
+        if let rawMic = env["LASTA_PREFER_DEFAULT_MIC"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawMic.isEmpty {
+            _preferSystemDefaultMic = (rawMic == "1" || rawMic == "true" || rawMic == "yes")
+        } else {
+            _preferSystemDefaultMic = UserDefaults.standard.bool(forKey: Self.kPreferDefaultMicKey)
+        }
+
+        if let envModel = env["LASTA_STT_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envModel.isEmpty {
+            _sttModel = envModel
+        } else if let saved = UserDefaults.standard.string(forKey: Self.kSttModelKey)?.trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty {
+            _sttModel = saved
+        } else {
+            _sttModel = "parakeet"
+        }
+    }
+
+    var preferSystemDefaultMic: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _preferSystemDefaultMic }
+        set {
+            lock.lock(); _preferSystemDefaultMic = newValue; lock.unlock()
+            UserDefaults.standard.set(newValue, forKey: Self.kPreferDefaultMicKey)
+        }
+    }
+
+    var sttModel: String {
+        get { lock.lock(); defer { lock.unlock() }; return _sttModel }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let val = trimmed.isEmpty ? "parakeet" : trimmed
+            lock.lock(); _sttModel = val; lock.unlock()
+            UserDefaults.standard.set(val, forKey: Self.kSttModelKey)
+        }
+    }
+}
+
+/// Clamshell-aware, 3.5mm-'emic'-safe, AirPods-A2DP-preserving mic selector (or System Default if preferred).
 func selectBestInputDevice() -> SelectedMicInfo? {
     let lidClosed = isClamshellClosed()
+    let preferDefault = LastaAudioPrefs.shared.preferSystemDefaultMic
     let defID = defaultAudioDevice(isInput: true)
     var infos: [SelectedMicInfo] = []
 
@@ -227,6 +275,10 @@ func selectBestInputDevice() -> SelectedMicInfo? {
         infos.append(SelectedMicInfo(deviceID: d, name: name, uid: uid, transport: tr, dataSource: ds, clockDomain: cd, isBluetooth: isBT, isInternalMic: isInternal))
     }
 
+    // 0. If user explicitly opted into System Default Mic (e.g. close-to-mouth AirPods mic during PTT), honor it first!
+    if preferDefault, let def = infos.first(where: { $0.deviceID == defID && (!$0.isInternalMic || !lidClosed) }) {
+        return def
+    }
     // 1. Default input if non-BT and not a dead closed-lid internal mic
     if let def = infos.first(where: { $0.deviceID == defID && !$0.isBluetooth && (!$0.isInternalMic || !lidClosed) }) {
         return def
@@ -405,7 +457,7 @@ private final class AtomicSpscBlockRing: @unchecked Sendable {
 
 // MARK: - Anti-Aliased vDSP 31-Tap FIR Decimator (48 kHz -> 16 kHz in 0.34 us/10ms!)
 
-private final class AntiAliasedResampler16k {
+final class AntiAliasedResampler16k {
     private static let taps48to16: [Float] = {
         let count = 31
         let mid = (count - 1) / 2
@@ -423,14 +475,15 @@ private final class AntiAliasedResampler16k {
         return h.map { Float($0 / sum) }
     }()
 
-    private var overlap = [Float](repeating: 0, count: 30)
-    private var scratch: [Float] = []
+    // Phase-continuous FIFO preserving 30-sample FIR history PLUS any `count % 3` remainder
+    // (critical on Apple Silicon where CoreAudio AUHAL delivers 512-frame buffers: 512 % 3 == 2!).
+    private var fifo48 = [Float](repeating: 0, count: 30)
     private var fracPos: Double = 0.0
     private var prevSample: Float = 0.0
     private var lpfState: Float = 0.0
 
     func reset() {
-        overlap = [Float](repeating: 0, count: 30)
+        fifo48 = [Float](repeating: 0, count: 30)
         fracPos = 0.0
         prevSample = 0.0
         lpfState = 0.0
@@ -438,25 +491,21 @@ private final class AntiAliasedResampler16k {
 
     func process(_ input: UnsafePointer<Float>, count: Int, inputRate: Double, into out: inout [Float]) {
         guard count > 0 else { return }
-        // Fast exact 48 kHz -> 16 kHz hardware-accelerated vDSP_desamp path!
+        // Fast exact 48 kHz -> 16 kHz hardware-accelerated vDSP_desamp path (zero dropped samples!)
         if abs(inputRate - 48000.0) < 1.0 {
-            let need = 30 + count
-            if scratch.count < need { scratch = [Float](repeating: 0, count: need) }
-            for i in 0..<30 { scratch[i] = overlap[i] }
-            for i in 0..<count { scratch[30 + i] = input[i] }
-            let tailStart = count
-            for i in 0..<30 { overlap[i] = scratch[tailStart + i] }
-
-            let outCount = count / 3
+            fifo48.append(contentsOf: UnsafeBufferPointer(start: input, count: count))
+            let avail = fifo48.count - 30
+            let outCount = avail / 3
             guard outCount > 0 else { return }
             var tmp = [Float](repeating: 0, count: outCount)
             Self.taps48to16.withUnsafeBufferPointer { fBuf in
-                scratch.withUnsafeBufferPointer { sBuf in
+                fifo48.withUnsafeBufferPointer { sBuf in
                     tmp.withUnsafeMutableBufferPointer { oBuf in
                         vDSP_desamp(sBuf.baseAddress!, 3, fBuf.baseAddress!, oBuf.baseAddress!, vDSP_Length(outCount), vDSP_Length(31))
                     }
                 }
             }
+            fifo48.removeFirst(outCount * 3)
             out.append(contentsOf: tmp)
             return
         }
@@ -489,6 +538,35 @@ private final class AntiAliasedResampler16k {
         }
         fracPos = pos - Double(count)
         prevSample = filtered[count - 1]
+    }
+}
+
+/// First-order 80 Hz high-pass & DC-blocking filter at 16 kHz for Bus A microphone audio.
+/// Strips DC bias, desk/chassis rumble, breath pops, and fan hum without phase tearing across frames.
+final class HighPassFilter80Hz {
+    private let alpha: Float = 0.9690724 // exp(-2 * pi * 80 / 16000)
+    private var prevX: Float = 0.0
+    private var prevY: Float = 0.0
+
+    func reset() {
+        prevX = 0.0
+        prevY = 0.0
+    }
+
+    func processInPlace(_ samples: inout [Float]) {
+        guard !samples.isEmpty else { return }
+        var xPrev = prevX
+        var yPrev = prevY
+        let a = alpha
+        for i in 0..<samples.count {
+            let x = samples[i]
+            let y = a * (yPrev + x - xPrev)
+            samples[i] = y
+            xPrev = x
+            yPrev = y
+        }
+        prevX = xPrev
+        prevY = yPrev
     }
 }
 
@@ -544,6 +622,32 @@ private final class RollingPcmRing {
     func clear() {
         lock.lock(); writePos = 0; totalWritten = 0; lock.unlock()
     }
+}
+
+// MARK: - Speech-Gated Peak Normalization for Local STT (Desk-Distance / Low-Gain Mic Fix)
+
+/// Gently lifts quiet real speech (e.g. MacBook mic at 35-40% gain while wearing AirPods)
+/// up toward `targetPeak` (capped at `maxGain`, default +18 dB) while leaving silence and
+/// already-loud speech completely untouched.
+func normalizePcmForStt(_ samples: [Int16], targetPeak: Float = 0.72, maxGain: Float = 8.0) -> [Int16] {
+    guard !samples.isEmpty else { return samples }
+    var peakAbs: Int32 = 0
+    for s in samples {
+        let a = abs(Int32(s))
+        if a > peakAbs { peakAbs = a }
+    }
+    // Never amplify pure silence / room floor (< -52 dBFS)
+    guard peakAbs >= 80 else { return samples }
+    let peakNorm = Float(peakAbs) / 32768.0
+    if peakNorm >= targetPeak { return samples }
+    let gain = min(maxGain, targetPeak / peakNorm)
+    if gain <= 1.08 { return samples }
+    var out = [Int16](repeating: 0, count: samples.count)
+    for i in 0..<samples.count {
+        let v = Float(samples[i]) * gain
+        out[i] = Int16(max(-32767.0, min(32767.0, v)))
+    }
+    return out
 }
 
 // MARK: - WAV Encoder + 200ms Silence Padding (Defeats Parakeet Mid-Speech Blackout Bug!)
@@ -832,6 +936,7 @@ final class AudioBusHub: @unchecked Sendable {
 
     // Resamplers (anti-aliased 48k -> 16k vDSP FIR!)
     private let micResampler = AntiAliasedResampler16k()
+    private let micHighPass = HighPassFilter80Hz()
     private let refLResampler = AntiAliasedResampler16k()
     private let refRResampler = AntiAliasedResampler16k()
 
@@ -1174,7 +1279,11 @@ final class AudioBusHub: @unchecked Sendable {
         uttRewindMic.removeAll(keepingCapacity: true)
         uttRewindRefL.removeAll(keepingCapacity: true)
         uttRewindRefR.removeAll(keepingCapacity: true)
-        uttStartedCold = (aecConvergedFrames < 80)
+        let willRunAec = (aecHandle != nil)
+            && (cachedOutRoute?.isBluetoothHeadphones != true)
+            && (cachedOutRoute?.isMuted != true)
+            && !activeExternalOutputApps().isEmpty
+        uttStartedCold = willRunAec && (aecConvergedFrames < 80)
 
         if !preRollClean.isEmpty && !captureDebug && !uttStartedCold {
             uttCleanPcm.append(contentsOf: preRollClean)
@@ -1267,6 +1376,19 @@ final class AudioBusHub: @unchecked Sendable {
             self.scheduleWarmTailLocked()
             self.checkExternalAudioAndGateTapLocked()
             completion(res)
+        }
+    }
+
+    func refreshInputDevice() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let want = selectBestInputDevice()
+            if self.audioUnit != nil && want?.deviceID != self.activeMic?.deviceID {
+                self.stopMicUnitLocked()
+                if (self.alwaysListeningActive || self.isRecording), let d = want {
+                    _ = self.startMicUnitLocked(mic: d)
+                }
+            }
         }
     }
 
@@ -1447,6 +1569,7 @@ final class AudioBusHub: @unchecked Sendable {
 
         micRing.reset()
         micResampler.reset()
+        micHighPass.reset()
         micStage16k.removeAll(keepingCapacity: true)
         micStageHeadHostNs = 0
         refCursorSynced = false
@@ -1612,6 +1735,7 @@ final class AudioBusHub: @unchecked Sendable {
             outM.reserveCapacity(blk.frameCount / 3 + 4)
             self.micResampler.process(lPtr, count: blk.frameCount, inputRate: blk.sampleRate, into: &outM)
             guard !outM.isEmpty else { return }
+            self.micHighPass.processInPlace(&outM)
             let endNs = blk.hostTimeNs + UInt64((Double(blk.frameCount) / max(1.0, blk.sampleRate)) * 1e9)
             self.micStage16k.append(contentsOf: outM)
             // Anchor head timestamp of micStage16k[0] cleanly from exact Mach host end time!

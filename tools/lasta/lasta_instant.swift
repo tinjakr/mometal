@@ -287,6 +287,22 @@ private let kHandsFreeStartRe = LastaRegex(
     #"^(?:always\s+listen|start\s+always\s+listening|turn\s+on\s+always\s+listening|enable\s+always\s+listening|hands[\s-]?free(?:\s+mode)?(?:\s+on)?)$"#,
     options: [.caseInsensitive]
 )
+private let kWindowExitFullscreenRe = LastaRegex(
+    #"^(?:exit|leave|un|close)\s+full[\s-]?screen(?:\s+mode)?$"#,
+    options: [.caseInsensitive]
+)
+private let kWindowFullscreenRe = LastaRegex(
+    #"^(?:(?:make\s+(?:it|this(?:\s+window)?)|enter|go|put\s+(?:it|this(?:\s+window)?)\s+(?:in|into)|toggle)\s+)?full[\s-]?screen(?:\s+(?:it|this(?:\s+window)?|window|mode))?$"#,
+    options: [.caseInsensitive]
+)
+private let kWindowFillRe = LastaRegex(
+    #"^(?:maximize|fill)\s+(?:the\s+|this\s+)?(?:window|screen)$"#,
+    options: [.caseInsensitive]
+)
+private let kWindowMinimizeRe = LastaRegex(
+    #"^minimize\s+(?:the\s+|this\s+)?(?:window|it)$"#,
+    options: [.caseInsensitive]
+)
 
 func matchInstant(_ text: String) -> InstantPlan? {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -412,6 +428,35 @@ func matchInstant(_ text: String) -> InstantPlan? {
             ],
             reply: "Live translation to \(lang.uppercased()) started.",
             toast: "Translate → \(lang.uppercased())"
+        )
+    }
+
+    if kWindowExitFullscreenRe.matches(s) {
+        return InstantPlan(
+            action: ["type": .string("app"), "action": .string("window_fullscreen"), "mode": .string("off")],
+            reply: "Exited full screen.",
+            toast: "Exit Full Screen"
+        )
+    }
+    if kWindowFullscreenRe.matches(s) {
+        return InstantPlan(
+            action: ["type": .string("app"), "action": .string("window_fullscreen"), "mode": .string("toggle")],
+            reply: "Toggled full screen.",
+            toast: "Full Screen"
+        )
+    }
+    if kWindowFillRe.matches(s) {
+        return InstantPlan(
+            action: ["type": .string("app"), "action": .string("window_fill")],
+            reply: "Maximized window.",
+            toast: "Fill Window"
+        )
+    }
+    if kWindowMinimizeRe.matches(s) {
+        return InstantPlan(
+            action: ["type": .string("app"), "action": .string("window_minimize")],
+            reply: "Minimized window.",
+            toast: "Minimized"
         )
     }
 

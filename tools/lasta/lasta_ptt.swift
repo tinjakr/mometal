@@ -105,15 +105,14 @@ final class ParakeetHttpClient: @unchecked Sendable {
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 10.0
-        cfg.timeoutIntervalForResource = 12.0
+        cfg.timeoutIntervalForRequest = 25.0
+        cfg.timeoutIntervalForResource = 30.0
         cfg.httpMaximumConnectionsPerHost = 2
         self.session = URLSession(configuration: cfg)
     }
 
-    private static var defaultModel: String {
-        let env = ProcessInfo.processInfo.environment["LASTA_STT_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return env.isEmpty ? "parakeet" : env
+    static var defaultModel: String {
+        LastaAudioPrefs.shared.sttModel
     }
 
     func transcribeWav(_ wav: Data, endpoint: String, model: String? = nil) async throws -> (text: String, sttMs: Double) {
@@ -139,9 +138,13 @@ final class ParakeetHttpClient: @unchecked Sendable {
         let resp: URLResponse
         do {
             (respData, resp) = try await session.data(for: req)
+        } catch let urlErr as URLError where urlErr.code == .timedOut {
+            throw NSError(domain: "stt", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "Local STT timed out at \(endpoint) (model may still be loading)"
+            ])
         } catch {
             throw NSError(domain: "stt", code: -1, userInfo: [
-                NSLocalizedDescriptionKey: "Local STT server unreachable at \(endpoint) (use ⌥Space to type or start speech-server/whisper)"
+                NSLocalizedDescriptionKey: "Local STT server unreachable at \(endpoint) (\(error.localizedDescription))"
             ])
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
@@ -157,8 +160,9 @@ final class ParakeetHttpClient: @unchecked Sendable {
         return (text, ms)
     }
 
-    func transcribeSamples(_ samples: [Int16], endpoint: String, model: String? = nil, padMs: Int = 150) async throws -> (text: String, sttMs: Double) {
-        let wav = encodeWav16kMono(samples, padMs: padMs, fadeMs: 10)
+    func transcribeSamples(_ samples: [Int16], endpoint: String, model: String? = nil, padMs: Int = 0) async throws -> (text: String, sttMs: Double) {
+        let leveled = normalizePcmForStt(samples)
+        let wav = encodeWav16kMono(leveled, padMs: padMs, fadeMs: 10)
         return try await transcribeWav(wav, endpoint: endpoint, model: model)
     }
 }
@@ -585,6 +589,7 @@ final class PttController {
     private func startCapture(showPillImmediately: Bool, handsFree: Bool) {
         activeTranscribeTask?.cancel()
         activeTranscribeTask = nil
+        gOut.write(["event": "ptt_start"])
         audio.beginRecordingAsync(captureDebug: false)
         gOwnWindows.setPttActive(true)
 
@@ -632,7 +637,7 @@ final class PttController {
 
         audio.finishRecording(tailMs: 50) { res in
             let durS = Double(res.cleanPcm.count) / 16000.0
-            if durS < 0.18 || res.peakRMS < 0.0020 {
+            if durS < 0.18 || res.peakRMS < 0.0015 {
                 gOut.write(["event": "ptt_stt_end"])
                 Task { @MainActor in HudManager.shared.hide() }
                 return
@@ -643,7 +648,7 @@ final class PttController {
                 PttController.shared.activeTranscribeTask = Task {
                     defer { gOut.write(["event": "ptt_stt_end"]) }
                     do {
-                        let (text, sttMs) = try await sttClient.transcribeSamples(res.cleanPcm, endpoint: endpoint, padMs: 150)
+                        let (text, sttMs) = try await sttClient.transcribeSamples(res.cleanPcm, endpoint: endpoint, padMs: 0)
                         guard !Task.isCancelled else { return }
                         if text.isEmpty {
                             HudManager.shared.hide()
@@ -655,7 +660,9 @@ final class PttController {
                             "event": "ptt_transcript",
                             "text": text,
                             "stt_ms": (sttMs * 10.0).rounded() / 10.0,
+                            "stt_model": ParakeetHttpClient.defaultModel,
                             "audio_s": (durS * 100.0).rounded() / 100.0,
+                            "peak_rms": (Double(res.peakRMS) * 10000.0).rounded() / 10000.0,
                             "mic": res.micName,
                             "aec_active": res.aecActive,
                             "aec_erle_db": (Double(res.aecErleDb) * 10.0).rounded() / 10.0,
@@ -682,6 +689,7 @@ final class PttController {
         activeSource = .none
         gOwnWindows.setPttActive(false)
         audio.cancelRecording()
+        gOut.write(["event": "ptt_cancel"])
         if hideHud {
             HudManager.shared.hide()
         }

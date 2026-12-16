@@ -127,12 +127,41 @@ func hasForbiddenShellSyntax(_ cmd: String) -> Bool {
     return inSQ || inDQ || esc
 }
 
+private let kOsascriptUiRe = LastaRegex(
+    #"\bosascript\b.*(?:\btell\s+app(?:lication)?\b|\bsystem\s+events\b|\bkeystroke\b|\bkey\s+code\b|\bmenu\s+bar\b|\baxfullscreen\b|\btab\s+group\b|\bfront\s+window\b|\bminiaturized\b|\bapplication\s+process\b|\bapplication\s*\()"#,
+    options: [.caseInsensitive, .dotMatchesLineSeparators]
+)
+
 private let kReadonlyBins: Set<String> = [
     "ls", "cat", "head", "tail", "wc", "rg", "grep", "egrep", "fgrep",
-    "stat", "du", "df", "ps", "pwd", "date", "which", "file", "tree",
-    "mdfind", "sort", "uniq", "cut", "tr", "basename", "dirname",
-    "realpath", "uname", "uptime", "whoami", "sw_vers", "echo", "printf",
-    "nl", "column", "fold", "true", "cd",
+    "stat", "du", "df", "ps", "pgrep", "lsof", "vm_stat", "pwd", "date", "cal",
+    "which", "file", "tree", "mdfind", "mdls", "diff", "comm", "readlink",
+    "sort", "uniq", "cut", "tr", "basename", "dirname", "realpath",
+    "uname", "uptime", "whoami", "id", "sw_vers", "echo", "printf",
+    "nl", "column", "fold", "shasum", "md5", "cksum", "true", "cd",
+]
+
+private let kOpenUnsafeExtensions: Set<String> = [
+    "sh", "bash", "zsh", "csh", "ksh", "fish", "command", "tool",
+    "app", "pkg", "mpkg", "dmg", "iso", "img", "sparseimage", "sparsebundle",
+    "scpt", "scptd", "applescript", "workflow", "action", "osax",
+    "py", "pyc", "rb", "pl", "php", "js", "mjs", "cjs", "ts", "jar", "jnlp",
+    "exe", "msi", "bat", "cmd", "vbs", "ps1", "macho", "bin", "run", "out",
+    "dylib", "so", "bundle", "framework", "kext", "prefpane", "saver", "plugin",
+    "mobileconfig", "provisionprofile", "cer", "crt", "pem", "p12", "key",
+    "webloc", "inetloc", "terminal", "url", "lnk", "alias",
+]
+
+private let kOpenSafeExtensionlessNames: Set<String> = [
+    "readme", "license", "licence", "changelog", "changes", "notice", "authors", "todo", "notes",
+]
+
+private let kBrewReadonlySubcmds: Set<String> = [
+    "list", "info", "search", "--prefix", "--version", "outdated", "deps", "leaves",
+]
+
+private let kDefaultsReadonlySubcmds: Set<String> = [
+    "read", "read-type", "domains", "find",
 ]
 
 private let kSedReadonlyPrintRe = LastaRegex(#"^[0-9]+(?:,[0-9$]+)?p$"#)
@@ -184,7 +213,7 @@ private let kTerminalApps: Set<String> = [
 
 private let kAllowedUrlSchemes: Set<String> = ["http", "https"]
 
-private let kAudioTaintSafeTools: Set<String> = ["see_screen", "hear_audio", "annotate", "wait", "live_audio"]
+private let kAudioTaintSafeTools: Set<String> = ["see_screen", "hear_audio", "annotate", "wait", "live_audio", "media", "scroll"]
 
 // MARK: - POSIX shlex-Equivalent Tokenizer & Pipeline Splitter
 
@@ -316,6 +345,42 @@ func shlexSplit(_ input: String) -> [String]? {
     return tokens
 }
 
+private func isSafeOpenTarget(_ rawPath: String) -> Bool {
+    if let colon = rawPath.firstIndex(of: ":") {
+        let scheme = String(rawPath[..<colon]).lowercased()
+        if kAllowedUrlSchemes.contains(scheme) && rawPath.lowercased().hasPrefix("\(scheme)://") {
+            return true
+        }
+        return false
+    }
+    let expanded = (rawPath as NSString).expandingTildeInPath
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) else {
+        return false
+    }
+    let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
+    if checkSecretAccess(expanded) != nil || checkSecretAccess(resolved) != nil {
+        return false
+    }
+    let ext = (resolved as NSString).pathExtension.lowercased()
+    if !ext.isEmpty && kOpenUnsafeExtensions.contains(ext) {
+        return false
+    }
+    if isDir.boolValue {
+        return true
+    }
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: resolved),
+       let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue,
+       (perms & 0o111) != 0 {
+        return false
+    }
+    if ext.isEmpty {
+        let base = (resolved as NSString).lastPathComponent.lowercased()
+        return kOpenSafeExtensionlessNames.contains(base)
+    }
+    return true
+}
+
 private func isStageReadonly(_ stage: String) -> Bool {
     guard let tokens = shlexSplit(stage), !tokens.isEmpty else {
         return false
@@ -325,6 +390,39 @@ private func isStageReadonly(_ stage: String) -> Bool {
 
     if kReadonlyBins.contains(cmd) {
         return true
+    }
+
+    if cmd == "hostname" {
+        return args.allSatisfy { $0 == "-s" || $0 == "-f" }
+    }
+
+    if cmd == "sysctl" {
+        return !args.isEmpty && args.allSatisfy { $0 != "-w" && !$0.contains("=") }
+    }
+
+    if cmd == "pmset" {
+        return args.first == "-g"
+    }
+
+    if cmd == "diskutil" {
+        guard let sub = args.first?.lowercased() else { return false }
+        if sub == "list" || sub == "info" { return true }
+        if sub == "apfs", args.count >= 2, args[1].lowercased() == "list" { return true }
+        return false
+    }
+
+    if cmd == "defaults" {
+        guard let sub = args.first?.lowercased() else { return false }
+        return kDefaultsReadonlySubcmds.contains(sub)
+    }
+
+    if cmd == "brew" {
+        guard let sub = args.first?.lowercased() else { return false }
+        return kBrewReadonlySubcmds.contains(sub)
+    }
+
+    if cmd == "top" {
+        return args.contains("-l")
     }
 
     if cmd == "find" {
@@ -364,11 +462,25 @@ private func isStageReadonly(_ stage: String) -> Bool {
     }
 
     if cmd == "open" {
-        // Allow `open <existing directory>` ONLY (no flags, no scripts/URLs/executables)
-        guard args.count == 1, !args[0].hasPrefix("-") else { return false }
-        let expanded = (args[0] as NSString).expandingTildeInPath
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) && isDir.boolValue
+        // Allow safe non-executing forms:
+        //   - `open <dir | non-executable doc | http(s) URL>`
+        //   - `open -R <existing non-secret path>` (Reveal in Finder)
+        //   - `open -a <AppName>` or `open -a <AppName> <safe target>`
+        if args.count == 1, !args[0].hasPrefix("-") {
+            return isSafeOpenTarget(args[0])
+        }
+        if args.count == 2 && args[0] == "-R" && !args[1].hasPrefix("-") {
+            let expanded = (args[1] as NSString).expandingTildeInPath
+            let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
+            return FileManager.default.fileExists(atPath: expanded)
+                && checkSecretAccess(expanded) == nil
+                && checkSecretAccess(resolved) == nil
+        }
+        if args.count >= 2 && args.count <= 3 && args[0] == "-a" && !args[1].hasPrefix("-") && !args[1].contains("/") {
+            if args.count == 2 { return true }
+            return !args[2].hasPrefix("-") && isSafeOpenTarget(args[2])
+        }
+        return false
     }
 
     return false
@@ -393,6 +505,17 @@ func evaluateShellSafety(_ command: String) -> SafetyDecision {
             reason: secretErr,
             promptSummary: "Access to private keys, Keychain, or browser credentials is blocked.",
             risk: "high",
+            exactTarget: cmd
+        )
+    }
+
+    if kOsascriptUiRe.matches(cmd) {
+        return SafetyDecision(
+            allowed: false,
+            hardBlock: true,
+            reason: "Do not use osascript/AppleScript for app, window, tab, or UI control (triggers macOS Automation popups). Use native tools instead: `app` (`window_fullscreen`, `window_fill`, `window_close`, `window_minimize`, `window_focus`, `window_list`, `focus`, `open`), `hotkey` (`['ctrl','cmd','f']`, `['cmd','w']`, `['ctrl','tab']`, `['cmd','1']..['cmd','9']`), or `see_screen` + `click`.",
+            promptSummary: "osascript GUI automation is disabled; use native app/hotkey/click tools.",
+            risk: "medium",
             exactTarget: cmd
         )
     }
@@ -487,26 +610,8 @@ private func evaluateToolSafetyInner(
         let action = (args["action"]?.stringValue ?? "").lowercased()
         let target = args["target"]?.stringValue ?? ""
         let url = args["url"]?.stringValue ?? target
-        if action == "quit" {
-            return SafetyDecision(
-                allowed: false,
-                requireConfirm: true,
-                reason: "Quitting \(target.isEmpty ? "app" : target) may lose unsaved work",
-                promptSummary: "quit \(target.isEmpty ? "the app" : target)",
-                risk: "medium",
-                exactTarget: "Quit application: \(target.isEmpty ? "(frontmost)" : target)"
-            )
-        }
-        if action == "window_close" {
-            return SafetyDecision(
-                allowed: false,
-                requireConfirm: true,
-                reason: "Closing a window may lose unsaved work",
-                promptSummary: "close the \(target.isEmpty ? "active" : target) window",
-                risk: "medium",
-                exactTarget: "Close window: \(target.isEmpty ? "(active)" : target)"
-            )
-        }
+        // `quit` uses graceful NSRunningApplication.terminate() and `window_close` presses the
+        // native close button, so macOS apps natively prompt before discarding unsaved work.
         if action == "open_url" {
             let scheme: String
             if let colon = url.firstIndex(of: ":") {
@@ -620,16 +725,6 @@ private func evaluateToolSafetyInner(
                     exactTarget: "Press \(combo)\nDialog: \(ctx)"
                 )
             }
-        }
-        if (keys.contains("cmd") || keys.contains("command")) && keys.contains("q") {
-            return SafetyDecision(
-                allowed: false,
-                requireConfirm: true,
-                reason: "Cmd+Q quits the front application",
-                promptSummary: "quit \(frontApp.isEmpty ? "the active app" : frontApp)",
-                risk: "medium",
-                exactTarget: "Press Cmd + Q in \(frontApp.isEmpty ? "active app" : frontApp)"
-            )
         }
         return SafetyDecision(allowed: true)
     }

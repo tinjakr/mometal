@@ -3,6 +3,7 @@
 
 #include "runtime.hpp"
 #include "ane_builder.hpp"
+#include "cohere_asr.hpp"
 #include "metal_ctx.hpp"
 #include "model_registry.hpp"
 #include "options.hpp"
@@ -102,6 +103,10 @@ GpuDeviceSummary RuntimeContext::gpu_summary() const {
 
 std::unique_ptr<Model> RuntimeContext::load_model(const ModelLoadConfig& cfg) {
     return ModelRegistry::load(impl_->ctx, cfg);
+}
+
+std::unique_ptr<SttEngine> RuntimeContext::load_stt(const std::string& model_dir) {
+    return load_cohere_asr_v2(impl_->ctx, model_dir);
 }
 
 SmcRunResult run_feynman_kac_smc(RuntimeContext& rt, Model& model, int first_token, const SmcRunConfig& cfg) {

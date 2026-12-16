@@ -404,16 +404,28 @@ private func deriveFastParakeetURL(_ speechURL: String) -> String {
 
 private let kLiveSttSession: URLSession = {
     let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = 10.0
-    cfg.timeoutIntervalForResource = 12.0
+    cfg.timeoutIntervalForRequest = 25.0
+    cfg.timeoutIntervalForResource = 30.0
     cfg.httpMaximumConnectionsPerHost = 2
     return URLSession(configuration: cfg)
 }()
 
 func transcribeWavFast(_ wav: Data, speechURL: String) async throws -> (text: String, sttMs: Double) {
-    let fastURL = deriveFastParakeetURL(speechURL)
+    let activeModel = LastaAudioPrefs.shared.sttModel
+    let isMometalDirect = speechURL.contains(":8089/") || activeModel.hasPrefix("cohere")
+    let fastURL: String
+    if isMometalDirect {
+        let trimmed = speechURL.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        if trimmed.hasSuffix("/v1/audio/transcriptions") {
+            fastURL = String(trimmed.dropLast("/v1/audio/transcriptions".count)) + "/transcribe"
+        } else {
+            fastURL = trimmed
+        }
+    } else {
+        fastURL = deriveFastParakeetURL(speechURL)
+    }
     let t0 = DispatchTime.now().uptimeNanoseconds
-    if fastURL.contains("/transcribe"), let u = URL(string: fastURL) {
+    if (isMometalDirect || activeModel == "parakeet"), fastURL.contains("/transcribe"), let u = URL(string: fastURL) {
         var req = URLRequest(url: u)
         req.httpMethod = "POST"
         req.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
@@ -426,7 +438,7 @@ func transcribeWavFast(_ wav: Data, speechURL: String) async throws -> (text: St
             return (text, ms)
         }
     }
-    return try await ParakeetHttpClient.shared.transcribeWav(wav, endpoint: speechURL, model: "parakeet")
+    return try await ParakeetHttpClient.shared.transcribeWav(wav, endpoint: speechURL, model: activeModel)
 }
 
 // MARK: - 2-Hour Rolling Transcript Ring & LiveAudioEngine
@@ -1039,6 +1051,7 @@ actor AlwaysListenEngine {
     private var sttInflight = false
     private var sttTask: Task<Void, Never>?
     private var utteranceGen = 0
+    private var suppressedByPtt = false
 
     init(
         speechURL: String = "http://127.0.0.1:8091/v1/audio/transcriptions",
@@ -1066,8 +1079,16 @@ actor AlwaysListenEngine {
 
     func setConfirming(_ c: Bool) { confirming = c }
 
+    func setSuppressedByPtt(_ suppressed: Bool) {
+        suppressedByPtt = suppressed
+        if suppressed {
+            resetUtterance()
+        }
+    }
+
     func setActive(_ a: Bool) {
         active = a
+        if !a { suppressedByPtt = false }
         resetUtterance()
         logFn("[always_listen] active=\(active)")
     }
@@ -1089,14 +1110,14 @@ actor AlwaysListenEngine {
 
     /// Direct in-process 160ms AEC3-cleaned mic chunk ingestion from `AudioBusHub`.
     func feedPcm(_ samples: [Int16], rms: Float, aecActive: Bool, aecErleDb: Float, micName: String) {
-        guard active else { return }
+        guard active && !suppressedByPtt else { return }
         if !micName.isEmpty { lastMic = micName }
         lastAecActive = aecActive
         lastAecErleDb = aecErleDb
 
         let prob = vadOverride?(samples, rms) ?? vad.speechProb(samples: samples, rms: rms)
-        let isSpeech = (rms >= 0.0042 && prob >= 0.50)
-        let strongOnset = (rms >= 0.0085 && prob >= 0.72)
+        let isSpeech = (rms >= 0.0028 && prob >= 0.55) || (rms >= 0.0042 && prob >= 0.50)
+        let strongOnset = (rms >= 0.0065 && prob >= 0.72)
 
         if !inSpeech {
             if isSpeech {
@@ -1175,7 +1196,7 @@ actor AlwaysListenEngine {
             peakRms = 0.0
         }
 
-        if durS < 0.25 || peakSnap < 0.0038 {
+        if durS < 0.25 || peakSnap < 0.0026 {
             if forceCommit, let cb = onSpeechAbort { Task { await cb() } }
             return
         }
@@ -1193,7 +1214,8 @@ actor AlwaysListenEngine {
             if let busyCb = onSttBusy { Task { await busyCb(false) } }
         }
         do {
-            let wav = encodeWav16kMono(pcm, padMs: 150, fadeMs: 10)
+            let leveled = normalizePcmForStt(pcm)
+            let wav = encodeWav16kMono(leveled, padMs: 0, fadeMs: 10)
             let (text, sttMs): (String, Double)
             if let ov = sttOverride {
                 (text, sttMs) = try await ov(wav)

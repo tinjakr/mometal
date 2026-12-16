@@ -194,6 +194,7 @@ if [[ "${BUNDLE_MOMETAL}" -eq 1 ]]; then
     fast_lmhead_m30.metallib
     qtip_moe_m30.metallib
     smc_twist_m30.metallib
+    cohere_asr_m30.metallib
   )
   COPIED_LIBS=0
   for lib in "${COMPANION_LIBS[@]}"; do

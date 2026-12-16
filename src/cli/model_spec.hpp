@@ -28,6 +28,14 @@ inline std::string expand_model_alias(const std::string& spec) {
     if (spec == "qwen3.8" || spec == "qwen38") return "mlx-community/Qwen3.8-27B-4bit";
     if (spec == "qwen3.5-9b" || spec == "qwen35-9b") return "mlx-community/Qwen3.5-9B-MLX-4bit";
     if (spec == "qwen3.5-4b" || spec == "qwen35-4b") return "mlx-community/Qwen3.5-4B-MLX-4bit";
+    if (spec == "cohere-transcribe-2-nano" || spec == "cohere-stt-nano")
+        return "mlx-community/cohere-transcribe-2.0-nano-8bit";
+    if (spec == "cohere-transcribe-2" || spec == "cohere-stt")
+        return "mlx-community/cohere-transcribe-2.0-8bit";
+    if (spec == "cohere-transcribe-2-nano-bf16")
+        return "CohereLabs/cohere-transcribe-2.0-nano";
+    if (spec == "cohere-transcribe-2-bf16")
+        return "CohereLabs/cohere-transcribe-2.0";
     return spec;
 }
 

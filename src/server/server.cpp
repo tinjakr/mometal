@@ -943,6 +943,11 @@ bool handle_health(ServerState& st, int fd, const std::string& method, const std
     obj["ane_offload_calls"] = static_cast<int64_t>(st.model.ane_offload_calls());
     obj["ane_offload_tokens"] = static_cast<int64_t>(st.model.ane_offload_tokens());
     obj["template_status"] = st.tok.template_status();
+    obj["stt"] = (st.cfg.stt != nullptr);
+    if (st.cfg.stt != nullptr) {
+        obj["stt_model"] = st.cfg.stt->model_id();
+        obj["stt_arch"] = st.cfg.stt->arch();
+    }
     if (!st.tok.template_sha256().empty()) {
         obj["template_sha256"] = st.tok.template_sha256();
     }
@@ -980,11 +985,128 @@ bool handle_models(ServerState& st, int fd, const std::string& method, const std
     m["capabilities"] = std::move(caps);
     Json::Array data;
     data.push_back(Json(std::move(m)));
+    if (st.cfg.stt != nullptr) {
+        Json::Object scaps;
+        scaps["audio_transcription"] = true;
+        Json::Object sm;
+        sm["id"] = st.cfg.stt->model_id();
+        sm["object"] = "model";
+        sm["owned_by"] = "mometal";
+        sm["capabilities"] = std::move(scaps);
+        data.push_back(Json(std::move(sm)));
+    }
     Json::Object resp;
     resp["object"] = "list";
     resp["data"] = std::move(data);
     return send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), cors,
                               /*head_only=*/(method == "HEAD"), /*timeout_ms=*/30000, keep_alive);
+}
+
+// POST /v1/audio/transcriptions (OpenAI multipart/form-data or raw audio/wav) and POST /transcribe (raw WAV).
+bool handle_audio_transcription(ServerState& st, int fd, const std::string& content_type,
+                                const std::string& body, const std::string& cors, bool keep_alive) {
+    if (st.cfg.stt == nullptr) {
+        return send_json_response(
+            fd, 503, "Service Unavailable",
+            make_openai_error_json("Speech-to-text is not enabled (start mometal serve with --stt <model>)",
+                                   "server_error"),
+            cors, /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+    }
+
+    std::string_view audio_bytes;
+    std::string language = "auto";
+    std::string transcript_mode = "clean";
+    std::string response_format = "json";
+
+    const std::string ct_low = to_lower_ascii(content_type);
+    if (ct_low.find("multipart/form-data") != std::string::npos) {
+        std::vector<MultipartPart> parts;
+        std::string parse_err;
+        if (!parse_multipart_form_data(content_type, body, parts, parse_err)) {
+            return send_json_response(
+                fd, 400, "Bad Request",
+                make_openai_error_json("Invalid multipart/form-data: " + parse_err),
+                cors, /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+        }
+        bool found_file = false;
+        for (const auto& part : parts) {
+            if (part.name == "file" || part.name == "audio") {
+                audio_bytes = part.data;
+                found_file = true;
+            } else if (part.name == "language") {
+                std::string v = trim_ows(part.data);
+                if (!v.empty()) language = std::move(v);
+            } else if (part.name == "mode" || part.name == "transcript_mode") {
+                std::string v = to_lower_ascii(trim_ows(part.data));
+                if (v == "clean" || v == "verbatim") transcript_mode = std::move(v);
+            } else if (part.name == "response_format") {
+                std::string v = to_lower_ascii(trim_ows(part.data));
+                if (!v.empty()) response_format = std::move(v);
+            }
+        }
+        if (!found_file || audio_bytes.empty()) {
+            return send_json_response(
+                fd, 400, "Bad Request",
+                make_openai_error_json("Missing non-empty 'file' audio part in multipart/form-data"),
+                cors, /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+        }
+    } else {
+        if (body.empty()) {
+            return send_json_response(
+                fd, 400, "Bad Request",
+                make_openai_error_json("Empty audio request body"),
+                cors, /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+        }
+        audio_bytes = body;
+    }
+
+    try {
+        const SttResult res = st.cfg.stt->transcribe_wav_bytes(
+            reinterpret_cast<const uint8_t*>(audio_bytes.data()), audio_bytes.size(),
+            language, transcript_mode, /*max_tokens=*/512);
+        std::fprintf(stderr,
+                     "[mometal] STT %.2fs -> %d tok in %.1f ms (fe %.1f, enc %.1f, dec %.1f): \"%s\"\n",
+                     res.audio_seconds, res.tokens, res.total_ms, res.frontend_ms, res.encode_ms, res.decode_ms,
+                     res.text.c_str());
+
+        if (response_format == "text") {
+            std::ostringstream oss;
+            oss << "HTTP/1.1 200 OK\r\n"
+                << "Content-Type: text/plain; charset=utf-8\r\n"
+                << cors_header_lines(cors)
+                << "Content-Length: " << res.text.size() << "\r\n";
+            if (keep_alive) {
+                oss << "Connection: keep-alive\r\n"
+                    << "Keep-Alive: timeout=" << KEEPALIVE_IDLE_TIMEOUT_SEC
+                    << ", max=" << MAX_KEEPALIVE_REQUESTS << "\r\n\r\n";
+            } else {
+                oss << "Connection: close\r\n\r\n";
+            }
+            oss << res.text;
+            std::string wire = oss.str();
+            return send_all_timeout(fd, wire.data(), wire.size(), 30000);
+        }
+
+        Json::Object out;
+        out["text"] = res.text;
+        out["language"] = res.language;
+        out["model"] = res.model_id;
+        out["duration"] = res.audio_seconds;
+        out["stt_ms"] = res.total_ms;
+        out["frontend_ms"] = res.frontend_ms;
+        out["encode_ms"] = res.encode_ms;
+        out["decode_ms"] = res.decode_ms;
+        out["tokens"] = res.tokens;
+        return send_json_response(fd, 200, "OK", Json(std::move(out)).dump(), cors,
+                                  /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+    } catch (const std::exception& ex) {
+        const std::string msg = ex.what();
+        const int code = (msg.rfind("WAV decode failed:", 0) == 0) ? 400 : 500;
+        const char* reason = (code == 400) ? "Bad Request" : "Internal Server Error";
+        const char* etype = (code == 400) ? "invalid_request_error" : "server_error";
+        return send_json_response(fd, code, reason, make_openai_error_json(msg, etype), cors,
+                                  /*head_only=*/false, /*timeout_ms=*/30000, keep_alive);
+    }
 }
 
 // POST /v1/messages/count_tokens. Does not take infer_mtx; images are sized from their dimensions, not encoded.
@@ -3724,10 +3846,12 @@ void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
 
         const bool is_count_tokens = (method == "POST" && route == "/v1/messages/count_tokens");
         const bool is_prewarm = (method == "POST" && (route == "/v1/messages/prewarm" || route == "/v1/prewarm"));
+        const bool is_audio_stt = (method == "POST" &&
+                                   (route == "/v1/audio/transcriptions" || route == "/transcribe"));
         const bool is_gen = (method == "POST" &&
                              (route == "/v1/chat/completions" || route == "/v1/completions" ||
                               route == "/v1/messages" || route == "/v1/responses"));
-        if (!is_count_tokens && !is_prewarm && !is_gen) {
+        if (!is_count_tokens && !is_prewarm && !is_audio_stt && !is_gen) {
             send_json_response(fd, 404, "Not Found",
                                is_anth_route
                                    ? make_anthropic_error_json("not found", "not_found_error")
@@ -3758,6 +3882,15 @@ void handle_connection(ServerState& st, int fd, bool allow_keep_alive = false,
 
         if (is_count_tokens) {
             const bool ok = handle_count_tokens(st, fd, body, cors, can_keep_alive);
+            body_budget.release();
+            if (!finish_or_park_keepalive(ok, can_keep_alive)) return;
+            continue;
+        }
+
+        if (is_audio_stt) {
+            const bool ok = handle_audio_transcription(st, fd, req_hdr.content_type, body, cors, can_keep_alive);
+            body.clear();
+            body.shrink_to_fit();
             body_budget.release();
             if (!finish_or_park_keepalive(ok, can_keep_alive)) return;
             continue;
@@ -3992,6 +4125,11 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     std::fprintf(stderr, "[mometal] Serving %s (%s) on http://%s%s%s:%d\n",
                  model_id.c_str(), model.info().arch.c_str(),
                  is_ipv6_lit ? "[" : "", bind_host_str.c_str(), is_ipv6_lit ? "]" : "", bound_port);
+    if (cfg.stt != nullptr) {
+        std::fprintf(stderr, "[mometal] STT ready: %s (%s, %.1f MiB) -> POST /v1/audio/transcriptions\n",
+                     cfg.stt->model_id().c_str(), cfg.stt->arch().c_str(),
+                     static_cast<double>(cfg.stt->weight_bytes()) / (1024.0 * 1024.0));
+    }
 
     struct WorkerGate {
         std::mutex mtx;

@@ -43,10 +43,11 @@ let kLastaToolsSchema: [JSONValue] = [
         "function": .object([
             "name": .string("shell"),
             "description": .string(
-                "Run a macOS zsh command directly (fast ~4ms). ALWAYS prefer `shell` for local files, " +
-                "folders, searching workspaces, reading code/docs, git, `open ~/path`, or process info. " +
-                "Never open Terminal just to type shell commands. Read-only commands run immediately; " +
-                "mutating/destructive commands ask the user to confirm."
+                "Run a macOS zsh command directly (fast ~4ms). Prefer `shell` for local files, " +
+                "folders, searching workspaces, reading code/docs, git, `open ~/path`, or read-only system info. " +
+                "NEVER use `osascript` or AppleScript for apps, windows, tabs, menus, or keystrokes — " +
+                "use `app`, `hotkey`, or `see_screen` + `click` instead. Never open Terminal just to type shell commands. " +
+                "Read-only commands run immediately; mutating/destructive commands ask the user to confirm."
             ),
             "parameters": .object([
                 "type": .string("object"),
@@ -176,7 +177,10 @@ let kLastaToolsSchema: [JSONValue] = [
         "type": .string("function"),
         "function": .object([
             "name": .string("app"),
-            "description": .string("Control macOS applications, URLs, and windows natively (<5ms)."),
+            "description": .string(
+                "Control macOS applications, URLs, and windows natively (<5ms, zero AppleScript/Automation popups). " +
+                "Use `window_fullscreen` to toggle macOS full screen and `window_fill` to maximize to desktop frame."
+            ),
             "parameters": .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -185,7 +189,7 @@ let kLastaToolsSchema: [JSONValue] = [
                         "enum": .array([
                             .string("open"), .string("focus"), .string("quit"), .string("open_url"),
                             .string("window_list"), .string("window_focus"), .string("window_close"),
-                            .string("window_minimize"), .string("window_fill"),
+                            .string("window_minimize"), .string("window_fill"), .string("window_fullscreen"),
                         ]),
                     ]),
                     "target": .object(["type": .string("string"), "description": .string("Application or window name")]),
@@ -531,8 +535,8 @@ func buildSystemPrompt(namesExtraPath: String? = nil, outputMode: String = "visu
     \(styleBlock)
 
     Tool strategy (OS-first, vision on-demand):
-    1. `shell`: ALWAYS prefer `shell` for local files, folders, searching workspaces, reading READMEs/code/logs, git, `open ~/path`, or process checks. Keep outputs compact (prefer `ls`, `find ... -maxdepth 3 -iname ...`, `rg -l`, `head -40` over verbose `ls -la` dumps) so replies stay fast. Never hijack a terminal window to type commands.
-    2. `app` and `media`: Use for launching/focusing/closing apps, opening URLs, window management, volume, and play/pause.
+    1. `shell`: Prefer `shell` for local files, folders, searching workspaces, reading READMEs/code/logs, git, `open ~/path`, or read-only system checks (`pgrep`, `lsof`, `df`, `pmset -g`, `defaults read`, etc.). Keep outputs compact (prefer `ls`, `find ... -maxdepth 3 -iname ...`, `rg -l`, `head -40` over verbose `ls -la` dumps) so replies stay fast. Never hijack a terminal window to type commands, and NEVER use `osascript` or AppleScript for apps, windows, tabs, menus, or keystrokes (it triggers macOS Automation popups and is blocked).
+    2. `app` and `media`: ALWAYS use `app` (`open`, `focus`, `quit`, `open_url`, `window_list`, `window_focus`, `window_close`, `window_minimize`, `window_fill`, `window_fullscreen`) and `hotkey` (`['ctrl','cmd','f']`, `['cmd','w']`, `['ctrl','tab']`, `['cmd','1']..['cmd','9']`) for apps, windows, and tabs, and `media` for volume and play/pause.
     3. `see_screen`: Call ONLY when you need to see the screen or interact with a GUI app. Coordinates (0..1000) always refer to the latest image shown to you (including zoomed crops).
     4. `hear_audio`: Call when the user asks what someone said in a video, podcast, meeting, or what is playing on their Mac. Combine `see_screen` + `hear_audio` in the same step for 'what is going on in this video?' questions.
     5. `live_audio`: Use to start, change language/mode, or stop real-time live captions / live translation on screen.
@@ -840,12 +844,23 @@ final class LocalNativeBridge: NativeBridgeProtocol, @unchecked Sendable {
 
     func frontApp() async -> [String: JSONValue] {
         let f = frontmostAppInfo()
+        var seen = Set<String>()
+        var openApps: [String] = []
+        for app in NSWorkspace.shared.runningApplications {
+            if app.activationPolicy != .regular || app.isTerminated { continue }
+            let name = (app.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty || name == "Lasta" || seen.contains(name) { continue }
+            seen.insert(name)
+            openApps.append(name)
+        }
+        openApps.sort()
         return [
             "ok": .bool(true),
             "app": .string(f.name),
             "bundle_id": .string(f.bundleID),
             "pid": .int(Int(f.pid)),
             "window_title": .string(f.windowTitle),
+            "open_apps": .array(openApps.prefix(24).map { .string($0) }),
         ]
     }
 
@@ -1537,7 +1552,12 @@ final class ToolExecutor: @unchecked Sendable {
                     let did = w["display_id"]?.intValue ?? 0
                     return "- \(app): \(title.isEmpty ? "(untitled)" : title) (display \(did))"
                 }
-                return .text("<screen_data>\nVisible windows:\n" + (lines.isEmpty ? "(none)" : lines.joined(separator: "\n")) + "\n</screen_data>")
+                let others = (res["other_running_apps"]?.arrayValue ?? []).compactMap { $0.stringValue }
+                var body = "Visible windows (current Space):\n" + (lines.isEmpty ? "(none)" : lines.joined(separator: "\n"))
+                if !others.isEmpty {
+                    body += "\nOther open apps (other Spaces / minimized — use app(focus) to switch):\n- " + others.prefix(18).joined(separator: ", ")
+                }
+                return .text("<screen_data>\n\(body)\n</screen_data>")
             }
             var clean = res
             clean.removeValue(forKey: "id")

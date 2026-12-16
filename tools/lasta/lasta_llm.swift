@@ -82,11 +82,17 @@ final class MometalClient: LLMClientProtocol, @unchecked Sendable {
     let baseURL: String
     private let modelLock = NSLock()
     private var _model: String
+    private var _sttModel: String?
     private let session: URLSession
 
     var model: String {
         get { modelLock.lock(); defer { modelLock.unlock() }; return _model }
         set { modelLock.lock(); _model = newValue; modelLock.unlock() }
+    }
+
+    var sttModel: String? {
+        get { modelLock.lock(); defer { modelLock.unlock() }; return _sttModel }
+        set { modelLock.lock(); _sttModel = newValue; modelLock.unlock() }
     }
 
     init(baseURL: String, model: String = "Qwen4-35B-A3B-4bit") {
@@ -112,8 +118,19 @@ final class MometalClient: LLMClientProtocol, @unchecked Sendable {
             let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
             let json = try JSONValue.parse(data: data)
-            if let models = json["data"]?.arrayValue, let first = models.first, let id = first["id"]?.stringValue, !id.isEmpty {
-                self.model = id
+            if let models = json["data"]?.arrayValue {
+                if let first = models.first, let id = first["id"]?.stringValue, !id.isEmpty {
+                    self.model = id
+                }
+                var detectedStt: String? = nil
+                for m in models {
+                    if m["capabilities"]?["audio_transcription"]?.boolValue == true,
+                       let id = m["id"]?.stringValue, !id.isEmpty {
+                        detectedStt = id
+                        break
+                    }
+                }
+                self.sttModel = detectedStt
             }
             return json
         } catch {
@@ -426,6 +443,7 @@ final class MometalManager: @unchecked Sendable {
             "--port", String(port),
             "--ane-unaligned",
             "--vision-sock", visionSock,
+            "--stt", "auto",
         ]
         if let qm = qtipMoe, !qm.isEmpty, qm != "off" {
             args.append(contentsOf: ["--qtip-moe", qm])

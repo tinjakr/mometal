@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model.hpp"
+#include "stt.hpp"
 #include "tokenizer.hpp"
 
 #include <cstdint>
@@ -35,6 +36,8 @@ struct ServerConfig {
     int parent_pid = 0;
     // Optional local Unix domain socket path (--vision-sock) for zero-copy IOSurface / raw frame pair ingest.
     std::string vision_sock_path;
+    // Optional built-in speech-to-text engine (--stt) serving POST /v1/audio/transcriptions and POST /transcribe.
+    SttEngine* stt = nullptr;
 };
 
 void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg);

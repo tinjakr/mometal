@@ -66,6 +66,7 @@ add_library(mometal_host STATIC
     src/core/binding_check.cpp
     src/core/options.cpp
     src/core/sampler.cpp
+    src/core/stt.cpp
     src/blocks/arch_specs.cpp
     src/text/tokenizer.cpp
     src/text/chat_templates.cpp
@@ -82,6 +83,7 @@ add_library(mometal_runtime STATIC
     src/core/smc_controller.mm
     src/core/hf_pull.mm
     src/core/metal_ctx.mm
+    src/core/cohere_asr.mm
     src/core/vision.mm
     src/ane/ane_runtime.mm
     src/ane/ane_split.mm
@@ -354,6 +356,7 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     mometal_add_companion_metallib("fast_lmhead"      "fast_lmhead.metal"      "metal3.0" "m30")
     mometal_add_companion_metallib("qtip_moe"         "qtip_moe.metal"         "metal3.0" "m30")
     mometal_add_companion_metallib("smc_twist"        "smc_twist.metal"        "metal3.0" "m30" "SAFE_IEEE")
+    mometal_add_companion_metallib("cohere_asr"       "cohere_asr.metal"       "metal3.0" "m30")
 
     add_custom_target(mometal_shaders ALL DEPENDS ${MOMETAL_METALLIBS} ${MOMETAL_COMPANION_METALLIBS})
     add_dependencies(mometal mometal_shaders)
@@ -581,6 +584,14 @@ if(BUILD_TESTING)
     add_dependencies(test_smc_controller mometal_shaders)
     add_test(NAME test_smc_controller COMMAND test_smc_controller "${CMAKE_CURRENT_SOURCE_DIR}/shaders/smc_twist.metal")
     set_tests_properties(test_smc_controller PROPERTIES LABELS "gpu;kernels")
+
+    add_executable(test_cohere_asr tests/test_cohere_asr.mm)
+    target_include_directories(test_cohere_asr PRIVATE ${MOMETAL_INCLUDE_DIRS})
+    target_link_libraries(test_cohere_asr PRIVATE mometal_runtime "-framework Metal" "-framework Foundation" "-framework Accelerate")
+    mometal_target_defaults(test_cohere_asr)
+    add_dependencies(test_cohere_asr mometal_shaders)
+    add_test(NAME test_cohere_asr COMMAND test_cohere_asr)
+    set_tests_properties(test_cohere_asr PROPERTIES LABELS "gpu;kernels")
 
     # Qwen4-35B-A3B parts against mlx-lm reference activations (single layers of the real model). They run only when
     # MOMETAL_QWEN4_REF names a directory holding refdump_f32/ and refdump/; otherwise they report Skipped. See

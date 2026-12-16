@@ -5,6 +5,7 @@
 #include "ane_builder.hpp"
 #include "model.hpp"
 #include "sampler.hpp"
+#include "stt.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -105,6 +106,7 @@ public:
 
     GpuDeviceSummary gpu_summary() const;
     std::unique_ptr<Model> load_model(const ModelLoadConfig& cfg);
+    std::unique_ptr<SttEngine> load_stt(const std::string& model_dir);
 
 private:
     struct Impl;

@@ -966,8 +966,102 @@ void Cli::index_suffix_dirs() {
 }
 
 
+int Cli::transcribe_cmd() {
+    try {
+        ScopedAutoreleasePool arp;
+        std::string stt_dir = model_dir;
+        if (stt_dir.empty()) {
+            for (const char* cand : {"cohere-transcribe-2-nano", "cohere-transcribe-2"}) {
+                try {
+                    stt_dir = resolve_model_spec(cand, /*require_config=*/true);
+                    break;
+                } catch (...) {}
+            }
+            if (stt_dir.empty()) {
+                std::fprintf(stderr,
+                             "Error: no cached STT model found. Download with:\n"
+                             "  mometal pull cohere-transcribe-2-nano\n");
+                return 1;
+            }
+        }
+
+        // Read WAV file into memory
+        std::ifstream ifs(stt_audio_path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            std::fprintf(stderr, "Error: cannot open audio file: %s\n", stt_audio_path.c_str());
+            return 1;
+        }
+        const std::streamsize fsz = ifs.tellg();
+        if (fsz <= 0) {
+            std::fprintf(stderr, "Error: audio file is empty: %s\n", stt_audio_path.c_str());
+            return 1;
+        }
+        std::vector<uint8_t> wav_bytes(static_cast<size_t>(fsz));
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(wav_bytes.data()), fsz)) {
+            std::fprintf(stderr, "Error: failed reading audio file: %s\n", stt_audio_path.c_str());
+            return 1;
+        }
+
+        RuntimeContext rt;
+        auto engine = rt.load_stt(stt_dir);
+        const SttResult res = engine->transcribe_wav_bytes(
+            wav_bytes.data(), wav_bytes.size(), stt_language, stt_mode, max_tokens);
+
+        if (json_output) {
+            Json::Object obj;
+            obj["text"] = res.text;
+            obj["language"] = res.language;
+            obj["model"] = res.model_id;
+            obj["audio_seconds"] = res.audio_seconds;
+            obj["load_ms"] = engine->load_time_ms();
+            obj["frontend_ms"] = res.frontend_ms;
+            obj["encode_ms"] = res.encode_ms;
+            obj["decode_ms"] = res.decode_ms;
+            obj["total_ms"] = res.total_ms;
+            obj["tokens"] = res.tokens;
+            std::printf("%s\n", Json(std::move(obj)).dump().c_str());
+        } else {
+            std::printf("%s\n", res.text.c_str());
+            std::fprintf(stderr,
+                         "[stt] %s | %.2fs audio -> %d tok in %.1f ms (fe %.1f, enc %.1f, dec %.1f | load %.0f ms)\n",
+                         res.model_id.c_str(), res.audio_seconds, res.tokens, res.total_ms,
+                         res.frontend_ms, res.encode_ms, res.decode_ms, engine->load_time_ms());
+        }
+        return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "Error: %s\n", ex.what());
+        return 1;
+    }
+}
+
 // mometal serve: the HTTP server.
 int Cli::serve() {
+    std::string stt_spec = stt_explicit
+        ? stt_model
+        : options::get_string(options::OptionId::SttModel).value_or(stt_model);
+    if (!stt_spec.empty() && stt_spec != "off" && stt_spec != "none") {
+        std::string resolved_stt;
+        if (stt_spec == "auto") {
+            for (const char* cand : {"cohere-transcribe-2-nano", "cohere-transcribe-2"}) {
+                try {
+                    resolved_stt = resolve_model_spec(cand, /*require_config=*/true);
+                    break;
+                } catch (...) {}
+            }
+        } else {
+            resolved_stt = resolve_model_spec(stt_spec, /*require_config=*/true);
+        }
+        if (!resolved_stt.empty() && rt_ctx) {
+            ScopedAutoreleasePool arp;
+            stt = rt_ctx->load_stt(resolved_stt);
+            std::fprintf(stderr, "[mometal] Loaded STT %s (%s, %.1f MiB) in %.0f ms\n",
+                         stt->model_id().c_str(), stt->arch().c_str(),
+                         static_cast<double>(stt->weight_bytes()) / (1024.0 * 1024.0),
+                         stt->load_time_ms());
+        }
+    }
+
     ServerConfig srv_cfg;
     srv_cfg.host = host;
     srv_cfg.port = port;
@@ -988,6 +1082,7 @@ int Cli::serve() {
     srv_cfg.vision_sock_path = !vision_sock_path.empty()
         ? vision_sock_path
         : options::get_string(options::OptionId::VisionSock).value_or("");
+    srv_cfg.stt = stt.get();
     run_http_server(*model, tok, srv_cfg);
     return 0;
 }
@@ -1563,6 +1658,7 @@ int main(int argc, char** argv) {
         }
         int rc = (cli.cmd == "build-ane") ? cli.build_ane()
                : (cli.cmd == "pull") ? cli.pull_cmd()
+               : (cli.cmd == "transcribe") ? cli.transcribe_cmd()
                : (cli.cmd == "doctor") ? cli.doctor()
                : (cli.cmd == "cache") ? cli.cache_cmd()
                : (cli.cmd == "triage") ? cli.triage()

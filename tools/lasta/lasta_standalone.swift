@@ -71,6 +71,7 @@ struct StandaloneConfig: Sendable {
     var qtipMoe: String? = nil
     var visionSock: String? = nil
     var speechURL: String = "http://127.0.0.1:8091/v1/audio/transcriptions"
+    var speechURLExplicit: Bool = false
     var task: String = ""
     var repoRoot: String = ""
 
@@ -109,7 +110,10 @@ struct StandaloneConfig: Sendable {
         }
         if let envModel = environment["LASTA_MODEL"], !envModel.isEmpty { cfg.model = envModel }
         if let envQtip = environment["LASTA_QTIP_MOE"], !envQtip.isEmpty { cfg.qtipMoe = envQtip }
-        if let envSpeech = environment["LASTA_SPEECH_URL"], !envSpeech.isEmpty { cfg.speechURL = envSpeech }
+        if let envSpeech = environment["LASTA_SPEECH_URL"], !envSpeech.isEmpty {
+            cfg.speechURL = envSpeech
+            cfg.speechURLExplicit = true
+        }
         var explicitSilent = false
         var positional: [String] = []
         var i = 1
@@ -153,7 +157,7 @@ struct StandaloneConfig: Sendable {
             case "--vision-sock":
                 if i + 1 < arguments.count { i += 1; cfg.visionSock = arguments[i] }
             case "--speech-url":
-                if i + 1 < arguments.count { i += 1; cfg.speechURL = arguments[i] }
+                if i + 1 < arguments.count { i += 1; cfg.speechURL = arguments[i]; cfg.speechURLExplicit = true }
             default:
                 if !arg.hasPrefix("-") {
                     positional.append(arg)
@@ -262,17 +266,26 @@ func runLastaDoctor(arguments: [String]) -> Int32 {
     Task.detached {
         let client = MometalClient(baseURL: "http://\(cfg.host):\(cfg.port)")
         if await client.healthCheck(timeout: 1.5) != nil {
-            mometalBox.set("live at http://\(cfg.host):\(cfg.port) (model=\(client.model))")
+            if let sttM = client.sttModel {
+                mometalBox.set("live at http://\(cfg.host):\(cfg.port) (model=\(client.model), stt=\(sttM))")
+                if !cfg.speechURLExplicit {
+                    speechBox.set("mometal built-in (\(sttM)) at http://\(cfg.host):\(cfg.port)/v1/audio/transcriptions")
+                }
+            } else {
+                mometalBox.set("live at http://\(cfg.host):\(cfg.port) (model=\(client.model))")
+            }
         }
         client.close()
 
-        let baseSpeech = cfg.speechURL.replacingOccurrences(of: "/v1/audio/transcriptions", with: "")
-        if let u = URL(string: "\(baseSpeech)/health") ?? URL(string: baseSpeech) {
-            var req = URLRequest(url: u)
-            req.timeoutInterval = 1.5
-            if let (_, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse, http.statusCode < 500 {
-                speechBox.set("live at \(baseSpeech)")
+        if speechBox.get() == nil {
+            let baseSpeech = cfg.speechURL.replacingOccurrences(of: "/v1/audio/transcriptions", with: "")
+            if let u = URL(string: "\(baseSpeech)/health") ?? URL(string: baseSpeech) {
+                var req = URLRequest(url: u)
+                req.timeoutInterval = 1.5
+                if let (_, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse, http.statusCode < 500 {
+                    speechBox.set("live at \(baseSpeech)")
+                }
             }
         }
         sem.signal()
@@ -455,6 +468,10 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
     private var menuPermAxItem: NSMenuItem?
     private var menuPermInputItem: NSMenuItem?
     private var menuPermMicItem: NSMenuItem?
+    private var menuPreferDefaultMicItem: NSMenuItem?
+    private var menuSttStatusItem: NSMenuItem?
+    private var menuSttModelItems: [String: NSMenuItem] = [:]
+    private var activeMometalSttModel: String? = nil
     private var alwaysListeningActive = false
     private var captionsActive = false
     private var inputTap: InputTapGuard?
@@ -563,9 +580,17 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
         }
         self.llmClient = client
         self.startedServer = spawned
-        logger.log("[lasta-swift] mometal ready at \(mgr.baseURL) (model=\(client.model), spawned=\(spawned))")
+        self.activeMometalSttModel = client.sttModel
+        let effectiveSpeechURL: String
+        if !config.speechURLExplicit, let sttM = client.sttModel, !sttM.isEmpty {
+            effectiveSpeechURL = "\(mgr.baseURL)/v1/audio/transcriptions"
+            logger.log("[lasta-swift] mometal ready at \(mgr.baseURL) (model=\(client.model), built-in stt=\(sttM), spawned=\(spawned))")
+        } else {
+            effectiveSpeechURL = config.speechURL
+            logger.log("[lasta-swift] mometal ready at \(mgr.baseURL) (model=\(client.model), speechURL=\(effectiveSpeechURL), spawned=\(spawned))")
+        }
 
-        let bridge = LocalNativeBridge(visionSock: mgr.visionSock, speechURL: config.speechURL)
+        let bridge = LocalNativeBridge(visionSock: mgr.visionSock, speechURL: effectiveSpeechURL)
         bridge.onStatusChange = { [weak self] st, _ in
             Task { @MainActor [weak self] in
                 self?.updateStatus(st)
@@ -577,7 +602,7 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
 
         let liveEngine = LiveAudioEngine(
             llm: client,
-            speechURL: config.speechURL,
+            speechURL: effectiveSpeechURL,
             logFn: logFn,
             onCaptionConfig: { [weak self] visible, mode, targetLang, paused, apps in
                 Task { @MainActor [weak self] in
@@ -595,7 +620,7 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
         }
 
         let alEngine = AlwaysListenEngine(
-            speechURL: config.speechURL,
+            speechURL: effectiveSpeechURL,
             onSpeechStart: { [weak self] in
                 guard let self else { return }
                 let hasPending = await self.pendingConfirms.hasPending()
@@ -689,7 +714,12 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
         }
 
         // Mode 3: Silent Visual HUD + Native AUHAL PTT + Always-Listening + Live Captions
-        let pttRes = PttController.shared.configure(enabled: true, speechURL: config.speechURL, autoSystemTap: true)
+        let setupStatus = LastaSetupStatus.current()
+        let pttRes = PttController.shared.configure(
+            enabled: true,
+            speechURL: effectiveSpeechURL,
+            autoSystemTap: setupStatus.screenRecording
+        )
         let kbTap = (pttRes["kb_tap"] as? Bool) ?? false
         let optSp = (pttRes["opt_space_hotkey"] as? Bool) ?? false
         let mic = (pttRes["selected_mic"] as? String) ?? "none"
@@ -702,7 +732,6 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
         if config.captions {
             _ = await liveEngine.start(mode: "transcribe", targetLang: "en")
         }
-        let setupStatus = LastaSetupStatus.current()
         let missingCore = setupStatus.missingCoreItems()
         if !missingCore.isEmpty {
             let missingList = missingCore.joined(separator: " & ")
@@ -953,21 +982,30 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
             Task { await alwaysListen?.setActive(active) }
             logger.log("[lasta-swift] always-listening hands-free mode=\(active ? "ON" : "OFF")")
 
+        case "ptt_start":
+            Task { await alwaysListen?.setSuppressedByPtt(true) }
+
+        case "ptt_cancel":
+            Task { await alwaysListen?.setSuppressedByPtt(false) }
+
         case "ptt_stt_start":
             Task {
                 await liveAudio?.setPttBusy(true)
-                await alwaysListen?.resetUtterance()
+                await alwaysListen?.setSuppressedByPtt(true)
             }
 
         case "ptt_stt_end":
-            Task { await liveAudio?.setPttBusy(false) }
+            Task {
+                await liveAudio?.setPttBusy(false)
+                await alwaysListen?.setSuppressedByPtt(false)
+            }
 
         case "ptt_transcript":
             guard config.silent else { return }
             let rawT = ((ev["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let frontHint = ((ev["front_app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             logger.log(
-                "[ptt] stt=\(ev["stt_ms"] ?? 0)ms dur=\(ev["audio_s"] ?? 0)s " +
+                "[ptt] stt=\(ev["stt_ms"] ?? 0)ms model=\(ev["stt_model"] ?? "") dur=\(ev["audio_s"] ?? 0)s rms=\(ev["peak_rms"] ?? 0) " +
                 "mic='\(ev["mic"] ?? "")' aec=\(ev["aec_active"] ?? false) erle=\(ev["aec_erle_db"] ?? 0)dB raw='\(rawT)'"
             )
             if !rawT.isEmpty {
@@ -1076,6 +1114,40 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
 
         menu.addItem(.separator())
 
+        let preferDefaultMicItem = NSMenuItem(
+            title: "Use System Default Mic (AirPods)",
+            action: #selector(menuTogglePreferDefaultMic),
+            keyEquivalent: ""
+        )
+        preferDefaultMicItem.target = self
+        menu.addItem(preferDefaultMicItem)
+        self.menuPreferDefaultMicItem = preferDefaultMicItem
+
+        let sttRoot = NSMenuItem(title: "Speech Recognition (STT)", action: nil, keyEquivalent: "")
+        let sttSub = NSMenu()
+        sttSub.delegate = self
+        let sttStatus = NSMenuItem(title: "Active STT: checking…", action: nil, keyEquivalent: "")
+        sttStatus.isEnabled = false
+        sttSub.addItem(sttStatus)
+        self.menuSttStatusItem = sttStatus
+        sttSub.addItem(.separator())
+        let sttPresets: [(id: String, label: String)] = [
+            ("parakeet", "Fallback: Parakeet TDT v3 (speech-server)"),
+            ("qwen3-1.7b", "Fallback: Qwen3-ASR 1.7B (speech-server)"),
+            ("qwen3-0.6b", "Fallback: Qwen3-ASR 0.6B (speech-server)"),
+        ]
+        for preset in sttPresets {
+            let mi = NSMenuItem(title: preset.label, action: #selector(menuSelectSttModel(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = preset.id
+            sttSub.addItem(mi)
+            self.menuSttModelItems[preset.id] = mi
+        }
+        sttRoot.submenu = sttSub
+        menu.addItem(sttRoot)
+
+        menu.addItem(.separator())
+
         let setupRoot = NSMenuItem(title: "Setup & Permissions", action: nil, keyEquivalent: "")
         let setupSub = NSMenu()
         setupSub.delegate = self
@@ -1127,6 +1199,16 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
         menuPermAxItem?.title = "\(st.accessibility ? "✓" : "!") Accessibility — \(st.accessibility ? "Granted" : "Open Settings…")"
         menuPermInputItem?.title = "\(st.inputMonitoring ? "✓" : "○") Input Monitoring — \(st.inputMonitoring ? "Granted" : "Optional (Right ⌘)…")"
         menuPermMicItem?.title = "\(st.microphone ? "✓" : "○") Microphone — \(st.microphone ? "Granted" : "Open Settings…")"
+        menuPreferDefaultMicItem?.state = LastaAudioPrefs.shared.preferSystemDefaultMic ? .on : .off
+        if let mStt = activeMometalSttModel, !config.speechURLExplicit {
+            menuSttStatusItem?.title = "✓ Built-in mometal: \(mStt)"
+        } else {
+            menuSttStatusItem?.title = "External STT: \(LastaAudioPrefs.shared.sttModel)"
+        }
+        let activeStt = LastaAudioPrefs.shared.sttModel
+        for (modelID, mi) in menuSttModelItems {
+            mi.state = (activeStt == modelID) ? .on : .off
+        }
     }
 
     private func presentBootErrorAlert(_ guidance: BootErrorGuidance) {
@@ -1181,6 +1263,24 @@ final class StandaloneAppController: NSObject, NSApplicationDelegate, NSMenuDele
         DrawManager.shared.clearAnnotations(animated: false)
         handleInProcessEvent(["event": "ui_action", "action": "clear_session"])
     }
+    @objc private func menuTogglePreferDefaultMic() {
+        let next = !LastaAudioPrefs.shared.preferSystemDefaultMic
+        LastaAudioPrefs.shared.preferSystemDefaultMic = next
+        AudioBusHub.shared.refreshInputDevice()
+        refreshPermissionMenuItems()
+        let chosen = selectBestInputDevice()?.name ?? "System Default"
+        logger.log("[lasta-swift] mic preference preferSystemDefaultMic=\(next) -> '\(chosen)'")
+        HudManager.shared.showToast("Mic: \(chosen)", icon: "mic.fill", duration: 2.0)
+    }
+
+    @objc private func menuSelectSttModel(_ sender: NSMenuItem) {
+        guard let modelID = sender.representedObject as? String, !modelID.isEmpty else { return }
+        LastaAudioPrefs.shared.sttModel = modelID
+        refreshPermissionMenuItems()
+        logger.log("[lasta-swift] STT model switched -> '\(modelID)'")
+        HudManager.shared.showToast("STT: \(modelID)", icon: "waveform", duration: 2.0)
+    }
+
     @objc private func menuOpenScreenSettings() { openSystemSettingsPrivacy("Privacy_ScreenCapture") }
     @objc private func menuOpenAxSettings() { openSystemSettingsPrivacy("Privacy_Accessibility") }
     @objc private func menuOpenInputSettings() { openSystemSettingsPrivacy("Privacy_ListenEvent") }
@@ -1457,7 +1557,11 @@ func runLastaSelfTests() -> Int32 {
     expect(matchInstant("bilingual captions in german")?.action["mode"]?.stringValue == "bilingual", "instant bilingual de")
     expect(matchInstant("stop listening")?.action["type"]?.stringValue == "hands_free", "instant hands_free stop")
     expect(matchInstant("always listen")?.action["action"]?.stringValue == "start", "instant hands_free start")
-    for q in ["scroll down", "next tab", "open Safari", "volume up?", "what is he saying right now?"] {
+    expect(matchInstant("full screen it")?.action["action"]?.stringValue == "window_fullscreen", "instant window_fullscreen")
+    expect(matchInstant("exit full screen")?.action["mode"]?.stringValue == "off", "instant exit full screen")
+    expect(matchInstant("maximize window")?.action["action"]?.stringValue == "window_fill", "instant window_fill")
+    expect(matchInstant("minimize it")?.action["action"]?.stringValue == "window_minimize", "instant window_minimize")
+    for q in ["scroll down", "next tab", "open Safari", "full screen Safari", "volume up?", "what is he saying right now?"] {
         expect(matchInstant(q) == nil, "instant negative: \(q)")
     }
 
@@ -1477,22 +1581,56 @@ func runLastaSelfTests() -> Int32 {
         "find ~/src -maxdepth 3 -iname '*alpha*' 2>/dev/null || ls ~/src",
         "ls ~/Downloads | head -20; du -sh ~/Downloads",
         "cd ~/src/mometal && git status -sb && git rev-list --count @{u}..HEAD",
+        "pgrep -lf mometal",
+        "lsof -i :8089",
+        "pmset -g batt",
+        "diskutil list",
+        "defaults read com.apple.finder AppleShowAllFiles",
+        "sysctl -n hw.memsize",
+        "brew list",
+        "open -a Safari",
+        "open https://github.com/rijad/mometal",
     ] {
         expect(evaluateShellSafety(cmd).allowed, "shell allow: \(cmd)")
     }
     let tmpDir = NSTemporaryDirectory() + "lasta-selftest-\(UUID().uuidString)"
     try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
-    let tmpFile = tmpDir + "/run.sh"
-    try? "#!/bin/sh\necho hi\n".write(toFile: tmpFile, atomically: true, encoding: .utf8)
+    let tmpScript = tmpDir + "/run.sh"
+    let tmpDoc = tmpDir + "/notes.md"
+    let tmpExec = tmpDir + "/tool.txt"
+    try? "#!/bin/sh\necho hi\n".write(toFile: tmpScript, atomically: true, encoding: .utf8)
+    try? "# Hello\n".write(toFile: tmpDoc, atomically: true, encoding: .utf8)
+    try? "x".write(toFile: tmpExec, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpExec)
     expect(evaluateShellSafety("open \(tmpDir)").allowed, "shell open existing dir")
-    expect(!evaluateShellSafety("open \(tmpFile)").allowed && evaluateShellSafety("open \(tmpFile)").requireConfirm, "shell block open file")
+    expect(evaluateShellSafety("open \(tmpDoc)").allowed, "shell open safe non-exec doc")
+    expect(evaluateShellSafety("open -R \(tmpScript)").allowed, "shell open -R reveal in Finder")
+    expect(evaluateShellSafety("open -a TextEdit \(tmpDoc)").allowed, "shell open -a safe doc")
+    expect(!evaluateShellSafety("open \(tmpScript)").allowed && evaluateShellSafety("open \(tmpScript)").requireConfirm, "shell block open script")
+    expect(!evaluateShellSafety("open \(tmpExec)").allowed && evaluateShellSafety("open \(tmpExec)").requireConfirm, "shell block open +x file")
+    expect(!evaluateShellSafety("open file:///etc/passwd").allowed && evaluateShellSafety("open file:///etc/passwd").requireConfirm, "shell block open file:// URL")
     try? FileManager.default.removeItem(atPath: tmpDir)
+
+    // UI-scripting osascript must hard-block (auto-redirect to native tools, zero user confirm / Automation popup!)
+    for osa in [
+        #"osascript -e 'tell application "Finder" to activate'"#,
+        #"osascript -e 'tell application "System Events" to tell process "Finder" to keystroke "f"'"#,
+        #"osascript -e 'tell app "Safari" to set current tab of front window to tab 2'"#,
+        #"osascript -l JavaScript -e 'Application("Finder").activate()'"#,
+    ] {
+        let d = evaluateShellSafety(osa)
+        expect(!d.allowed && d.hardBlock && !d.requireConfirm, "shell osascript UI hard_redirect: \(osa)")
+    }
 
     for cmd in [
         "rm foo.txt", "mv a b", "echo hi > out.txt", "ls; rm foo", "ls && rm foo",
         "find . -name '*.tmp' -delete", "find . -exec rm {} +",
         "git push origin main", "git branch -D feature",
         "sed -i '' 's/a/b/' foo.txt", "sed -n '1w /tmp/x' foo.txt", "sed -n '1,5p' -i foo.txt",
+        "defaults write com.apple.finder AppleShowAllFiles -bool true",
+        "diskutil eraseDisk APFS Test disk9",
+        "sysctl -w kern.maxfiles=100",
+        "brew install jq",
         "python3 -c 'print(1)'", "curl https://example.com", "echo $(whoami)", "echo `whoami`",
         "echo \"$(whoami)\"", "echo \"`whoami`\"", "ls (foo)", "ls {a,b}",
     ] {
@@ -1519,7 +1657,10 @@ func runLastaSelfTests() -> Int32 {
     expect(evaluateToolSafety(toolName: "click", args: [:], pointInfo: ["label": .string("Delete Permanently")]).requireConfirm, "gui block destructive")
     expect(evaluateToolSafety(toolName: "click", args: [:], frontApp: "Mail", pointInfo: ["label": .string("Send"), "app": .string("Mail")]).requireConfirm, "gui block Mail Send")
     expect(evaluateToolSafety(toolName: "hotkey", args: ["keys": .array([.string("return")])], dialogInfo: ["dialog_context": .string("Empty Trash permanently?")]).requireConfirm, "gui block risky dialog Return")
-    expect(evaluateToolSafety(toolName: "hotkey", args: ["keys": .array([.string("cmd"), .string("q")])], frontApp: "Notes").requireConfirm, "gui block Cmd+Q")
+    expect(evaluateToolSafety(toolName: "hotkey", args: ["keys": .array([.string("cmd"), .string("q")])], frontApp: "Notes").allowed, "gui allow graceful Cmd+Q")
+    expect(evaluateToolSafety(toolName: "app", args: ["action": .string("window_close"), "target": .string("Finder")]).allowed, "app allow window_close")
+    expect(evaluateToolSafety(toolName: "app", args: ["action": .string("window_fullscreen"), "target": .string("Finder")]).allowed, "app allow window_fullscreen")
+    expect(evaluateToolSafety(toolName: "app", args: ["action": .string("quit"), "target": .string("Notes")]).allowed, "app allow graceful quit")
     expect(evaluateToolSafety(toolName: "app", args: ["action": .string("open_url"), "url": .string("https://github.com")]).allowed, "url allow https")
     expect(evaluateToolSafety(toolName: "app", args: ["action": .string("open_url"), "url": .string("file:///etc/passwd")]).requireConfirm, "url block file://")
 
@@ -1527,6 +1668,8 @@ func runLastaSelfTests() -> Int32 {
     expect(evaluateToolSafety(toolName: "hear_audio", args: [:], taintedByAudio: true).allowed, "audio taint allows hear_audio")
     expect(evaluateToolSafety(toolName: "annotate", args: [:], taintedByAudio: true).allowed, "audio taint allows annotate")
     expect(evaluateToolSafety(toolName: "live_audio", args: [:], taintedByAudio: true).allowed, "audio taint allows live_audio")
+    expect(evaluateToolSafety(toolName: "media", args: ["action": .string("play_pause")], taintedByAudio: true).allowed, "audio taint allows media")
+    expect(evaluateToolSafety(toolName: "scroll", args: ["direction": .string("down")], taintedByAudio: true).allowed, "audio taint allows scroll")
     expect(evaluateToolSafety(toolName: "shell", args: ["command": .string("ls ~/Documents")], taintedByAudio: true).requireConfirm, "audio taint blocks shell")
     expect(evaluateToolSafety(toolName: "click", args: ["x": .int(200), "y": .int(200)], taintedByAudio: true).requireConfirm, "audio taint blocks click")
     expect(evaluateToolSafety(toolName: "app", args: ["action": .string("open_url"), "url": .string("https://example.com")], taintedByAudio: true).requireConfirm, "audio taint blocks open_url")
@@ -1560,6 +1703,51 @@ func runLastaSelfTests() -> Int32 {
 
     let wav = encodeWav16kMono([Int16](repeating: 1000, count: 1600), padMs: 200, fadeMs: 15)
     expect(wav.count == 44 + 16000 && String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF", "encodeWav16kMono padded size")
+
+    // 5b. AntiAliasedResampler16k 512-frame (512%3==2) phase-continuity + normalizePcmForStt
+    let total48 = 512 * 6 // 3072 samples @ 48 kHz -> exact 1024 samples @ 16 kHz
+    let sine48: [Float] = (0..<total48).map { i in
+        sinf(2.0 * Float.pi * 1000.0 * Float(i) / 48000.0) * 0.5
+    }
+    let resChunked = AntiAliasedResampler16k()
+    var outChunked: [Float] = []
+    for blk in 0..<6 {
+        sine48.withUnsafeBufferPointer { buf in
+            resChunked.process(buf.baseAddress!.advanced(by: blk * 512), count: 512, inputRate: 48000.0, into: &outChunked)
+        }
+    }
+    let resContig = AntiAliasedResampler16k()
+    var outContig: [Float] = []
+    sine48.withUnsafeBufferPointer { buf in
+        resContig.process(buf.baseAddress!, count: total48, inputRate: 48000.0, into: &outContig)
+    }
+    var maxResampDiff: Float = 0
+    if outChunked.count == outContig.count {
+        for i in 0..<outChunked.count {
+            let d = abs(outChunked[i] - outContig[i])
+            if d > maxResampDiff { maxResampDiff = d }
+        }
+    }
+    expect(outChunked.count == 1024 && outContig.count == 1024 && maxResampDiff < 1e-6, "AntiAliasedResampler16k 512-frame exact zero-drop (n=\(outChunked.count), maxDiff=\(maxResampDiff))")
+
+    let quietSpeech: [Int16] = [0, 1000, -1000, 500]
+    let normQuiet = normalizePcmForStt(quietSpeech)
+    expect(normQuiet[1] == 8000 && normQuiet[2] == -8000, "normalizePcmForStt lifts quiet speech capped at 8x (got \(normQuiet[1]))")
+    let pureSilence: [Int16] = [0, 20, -15, 10]
+    expect(normalizePcmForStt(pureSilence) == pureSilence, "normalizePcmForStt leaves silence untouched")
+    let loudSpeech: [Int16] = [0, 28000, -25000]
+    expect(normalizePcmForStt(loudSpeech) == loudSpeech, "normalizePcmForStt leaves loud speech untouched")
+
+    // 5c. HighPassFilter80Hz removes DC bias and preserves voice band (440 Hz)
+    let hpf = HighPassFilter80Hz()
+    var dcPlusVoice: [Float] = (0..<1600).map { i in
+        0.25 + 0.5 * sinf(2.0 * Float.pi * 440.0 * Float(i) / 16000.0)
+    }
+    hpf.processInPlace(&dcPlusVoice)
+    let tailSlice = dcPlusVoice.suffix(640)
+    let dcMean = abs(tailSlice.reduce(0, +) / Float(tailSlice.count))
+    let voicePeak = tailSlice.map { abs($0) }.max() ?? 0
+    expect(dcMean < 0.01 && voicePeak > 0.45 && voicePeak < 0.55, "HighPassFilter80Hz strips DC bias & preserves 440Hz (dcMean=\(dcMean), peak=\(voicePeak))")
 
     expect(looksAlreadyTargetLang("This is the way we build the system for you and the team.", targetLang: "en"), "lang detect en true")
     expect(!looksAlreadyTargetLang("Das ist die Art und Weise wie wir das System bauen.", targetLang: "en"), "lang detect de!=en")
@@ -1639,6 +1827,7 @@ func runLastaSelfTests() -> Int32 {
     expect(toolOutputIndicatesErrorOrEmpty("exit=0 (5ms)\n(no output)"), "detect empty shell output")
     expect(!toolOutputIndicatesErrorOrEmpty("exit=0 (8ms)\nREADME.md"), "healthy shell output not error")
     expect(!toolOutputIndicatesErrorOrEmpty("User declined confirmation to run shell command"), "declined confirm not error")
+    expect(toolOutputIndicatesErrorOrEmpty("Blocked by safety policy: Do not use osascript"), "policy redirect keeps thinking")
     let parsedUrlCfg = StandaloneConfig.parse(arguments: ["Lasta", "--url", "http://127.0.0.1:9099", "--qtip-moe", "fisher_c"])
     expect(parsedUrlCfg.host == "127.0.0.1" && parsedUrlCfg.port == 9099 && parsedUrlCfg.qtipMoe == "fisher_c", "CLI --url and --qtip-moe parse")
     let parsedEnvCfg = StandaloneConfig.parse(
@@ -1826,13 +2015,21 @@ func runLastaSelfTests() -> Int32 {
         let gotUtts = uttsBox.get() ?? []
         check(gotUtts == ["What's on my screen?", "Highlight the export button."], "AlwaysListenEngine 2 consecutive turns (got \(gotUtts))")
 
+        // PTT suppression must ignore audio chunks while PTT is active
+        await al.setSuppressedByPtt(true)
+        for _ in 0..<3 { await al.feedPcm(loud, rms: 0.18, aecActive: true, aecErleDb: 38.0, micName: "TestMic") }
+        for _ in 0..<4 { await al.feedPcm(quiet, rms: 0.0003, aecActive: true, aecErleDb: 38.0, micName: "TestMic") }
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        await al.setSuppressedByPtt(false)
+        check((uttsBox.get() ?? []).count == 2, "AlwaysListenEngine suppressed while PTT active")
+
         asyncFailures.set(errs)
         sem.signal()
     }
     sem.wait()
 
     let aErrs = asyncFailures.get() ?? []
-    let asyncChecks = 11
+    let asyncChecks = 12
     passed += (asyncChecks - aErrs.count)
     for e in aErrs {
         failed += 1

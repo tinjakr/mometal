@@ -19,6 +19,7 @@ REQUIRED_COMPANION_METALLIBS = (
     "fast_lmhead_m30.metallib",
     "qtip_moe_m30.metallib",
     "smc_twist_m30.metallib",
+    "cohere_asr_m30.metallib",
 )
 
 
@@ -66,7 +67,7 @@ def build_tarball(root: pathlib.Path, bin_path: pathlib.Path, out_dir: pathlib.P
 
     with tarfile.open(tar_path, "w:gz", format=tarfile.GNU_FORMAT) as tf:
         tf.add(bin_path, arcname=f"{stem}/bin/mometal", filter=_normalize_tarinfo)
-        # Include shader sources/headers first, then the 7 companion precompiled .metallib files with
+        # Include shader sources/headers first, then the companion precompiled .metallib files with
         # integer tarinfo.mtime >= max_src_mtime (and zero float PAX mtimes) so extracted companions
         # stay strictly fresh on APFS without triggering JIT fallback.
         for p in shader_sources:

@@ -380,6 +380,7 @@ struct RequestHeaders {
     std::string authorization;
     std::string x_api_key;
     std::string cors_request_headers;
+    std::string content_type;
 };
 
 // Parses an HTTP authority ("host[:port]" or "[ipv6][:port]") strictly, rejecting userinfo, path,
@@ -811,6 +812,8 @@ inline bool read_http_headers(int fd, std::string& rx_carry, std::string& method
                 req_hdr.x_api_key = val;
             } else if (name == "access-control-request-headers") {
                 req_hdr.cors_request_headers = val;
+            } else if (name == "content-type") {
+                req_hdr.content_type = val;
             }
             if (nl == std::string_view::npos) break;
             pos = nl + 2;

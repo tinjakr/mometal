@@ -117,7 +117,9 @@ func isSimpleConversationalTurn(_ userText: String) -> Bool {
 func toolOutputIndicatesErrorOrEmpty(_ text: String) -> Bool {
     let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
     if s.isEmpty { return true }
-    if s.hasPrefix("Error:") || s.hasPrefix("Command timed out") { return true }
+    if s.hasPrefix("Error:") || s.hasPrefix("Command timed out") || s.hasPrefix("Blocked by safety policy:") {
+        return true
+    }
     if s.contains("(no output)") || s.contains("\nSTDERR:\n") { return true }
     if s.hasPrefix("exit=") && !s.hasPrefix("exit=0 ") && !s.hasPrefix("exit=0\n") && s != "exit=0" {
         return true
@@ -491,15 +493,20 @@ final class LastaAgent: @unchecked Sendable {
         executor.resetTurnState()
 
         var frontApp = (frontAppHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if frontApp.isEmpty {
-            let fi = await native.frontApp()
-            if fi["ok"]?.boolValue == true {
+        var openApps: [String] = []
+        let fi = await native.frontApp()
+        if fi["ok"]?.boolValue == true {
+            if frontApp.isEmpty {
                 frontApp = fi["app"]?.stringValue ?? ""
+            }
+            if let arr = fi["open_apps"]?.arrayValue {
+                openApps = arr.compactMap { $0.stringValue }.filter { !$0.isEmpty }
             }
         }
 
         var ctxParts: [String] = []
         if !frontApp.isEmpty { ctxParts.append("App: \(frontApp)") }
+        if !openApps.isEmpty { ctxParts.append("OpenApps: \(openApps.joined(separator: ", "))") }
         if let las = liveAudioStatus, !las.isEmpty { ctxParts.append("LiveAudio: \(las)") }
         let prefix = ctxParts.isEmpty ? "" : "[\(ctxParts.joined(separator: " | "))] "
 
@@ -527,6 +534,7 @@ final class LastaAgent: @unchecked Sendable {
         var prevHadErrorOrEmpty = false
         var consecutiveDuplicates = 0
         var seenShellCalls = Set<String>()
+        var clickCounts: [String: Int] = [:]
         do {
             for step in 1...Self.maxStepsPerTurn {
                 try Task.checkCancellation()
@@ -663,12 +671,18 @@ final class LastaAgent: @unchecked Sendable {
                         let t0 = DispatchTime.now().uptimeNanoseconds
                         let result: ToolResultContent
                         let dedupKey = (tname == "shell") ? targs.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                        let clickKey = (tname == "click") ? targs.trimmingCharacters(in: .whitespacesAndNewlines) : ""
                         if !dedupKey.isEmpty && seenShellCalls.contains(dedupKey) {
                             stepHadDuplicateCall = true
                             stepHadErrorOrEmpty = true
                             result = .text("[duplicate command skipped] You already ran this exact shell command earlier in this turn and received its output above. Run a different command or reply directly to the user.")
+                        } else if !clickKey.isEmpty && (clickCounts[clickKey] ?? 0) >= 2 {
+                            stepHadDuplicateCall = true
+                            stepHadErrorOrEmpty = true
+                            result = .text("[duplicate click skipped] You already clicked this exact target multiple times in this turn without changing the screen. Inspect closely with see_screen(zoom_box=...), try a different element or hotkey, or explain what you see to the user.")
                         } else {
                             if !dedupKey.isEmpty { seenShellCalls.insert(dedupKey) }
+                            if !clickKey.isEmpty { clickCounts[clickKey, default: 0] += 1 }
                             result = try await executor.execute(name: tname, rawArgs: targs, isLastInBatch: idx == nTcs - 1)
                         }
                         let toolMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6

@@ -41,7 +41,8 @@ enum class OptionType : uint8_t {
     X(DynPrec,                 "MOMETAL_DYN_PREC",           String, Public, "--dyn-prec", "Dynamic-precision decode mode (off|hq|q4|fast)") \
     X(Qwen4AneUnaligned,       "MOMETAL_QWEN4_ANE_UNALIGNED",Bool,   Public, "--ane-unaligned", "Allow Qwen4 ANE prefill on unaligned incremental turns") \
     X(Qwen4AneMin,             "MOMETAL_QWEN4_ANE_MIN",      Int,    Public, "", "Override Qwen4 ANE minimum token threshold") \
-    X(VisionSock,              "MOMETAL_VISION_SOCK",        String, Public, "--vision-sock", "Local Unix domain socket path for zero-copy vision frame ingest")
+    X(VisionSock,              "MOMETAL_VISION_SOCK",        String, Public, "--vision-sock", "Local Unix domain socket path for zero-copy vision frame ingest") \
+    X(SttModel,                "MOMETAL_STT",                String, Public, "--stt", "Optional speech-to-text model for serve (off|auto|<spec>)")
 
 #define MOMETAL_DEV_OPTIONS(X) \
     X(MtlShaderValidation,     "MTL_SHADER_VALIDATION",      Bool,   Dev, "", "Metal runtime shader validation active") \

@@ -37,13 +37,14 @@ inline void print_usage() {
         "                    (Qwen4 input-projection packs; auto = w8a8 on M4+, f16 on M1-M3)\n"
         "  mometal pull      <org/repo|alias> [--revision REV] [--file NAME]\n"
         "                    (native zero-Python download into ~/.cache/huggingface/hub)\n"
+        "  mometal transcribe <audio.wav> [--model cohere-transcribe-2-nano|cohere-transcribe-2|<dir>] [--language en|auto|...] [--mode clean|verbatim] [--json]\n"
         "  mometal doctor    [--json] [--memory-budget-mb N]\n"
         "  mometal cache     ls|rm [--cache-dir <dir>] [--all]\n"
         "  mometal triage    <model_dir|file.gguf> [--json]\n"
         "  mometal router    --route id=spec [--route ...] [--max-resident N] [--host 127.0.0.1] [--port 8089] [--cors-origin ORIGIN] [--api-key KEY]\n"
         "  mometal -V | --version | -h | --help\n\n"
         "Model specs:\n"
-        "  Local safetensors/GGUF directory, single .gguf file, HuggingFace repo ID cached locally (org/repo), or alias (qwen4, qwen4-dflash, qwen3.8, qwen3.5-9b, qwen3.5-4b).\n\n"
+        "  Local safetensors/GGUF directory, single .gguf file, HuggingFace repo ID cached locally (org/repo), or alias (qwen4, qwen4-dflash, qwen3.8, qwen3.5-9b, qwen3.5-4b, cohere-transcribe-2-nano, cohere-transcribe-2).\n\n"
         "Options:\n"
         "  -m, --model SPEC       Model directory, single .gguf file, cached HuggingFace org/repo, or alias (also accepted positionally)\n"
         "  -p, --prompt TEXT      Prompt text (run)\n"
@@ -99,6 +100,9 @@ inline void print_usage() {
         "  --cors-origin ORIGIN   Extra web origin allowed to call the server, or '*' for any (default: pages on this machine only)\n"
         "  --api-key KEY          Require 'Authorization: Bearer KEY' or 'x-api-key: KEY' on every request (default: $MOMETAL_API_KEY, else none)\n"
         "  --no-keep-warm         Disable periodic idle GPU/ANE keep-warm pings in serve mode\n"
+        "  --stt SPEC             Enable built-in speech-to-text in serve mode: off|auto|<spec> (default: off; serves POST /v1/audio/transcriptions)\n"
+        "  --language LANG        Speech-to-text language code for transcribe: en|de|fr|...|auto (default: en)\n"
+        "  --mode MODE            Speech-to-text mode for transcribe: clean|verbatim (default: clean)\n"
         "  --no-nvfp4-act         Inkling2: skip NVFP4 activation rounding (faster, slight diff)\n"
         "  --allow-lossy-q4       Permit Q4 repacking for non-Q4 checkpoints when explicitly requested\n"
         "  --checked              Enable Checked Metal dispatch validation proxy\n"
@@ -223,6 +227,11 @@ struct CliOptions {
     std::string ane_models_dir = "auto";
     bool ane_unaligned = false;
     std::string vision_sock_path;
+    std::string stt_model = "off";
+    bool stt_explicit = false;
+    std::string stt_audio_path;
+    std::string stt_language = "en";
+    std::string stt_mode = "clean";
     std::string dyn_prec_mode = "off";
     bool dyn_prec_explicit = false;
     std::string fast_lmhead_mode = "auto";
@@ -328,7 +337,8 @@ struct CliOptions {
 inline bool CliOptions::parse_args(int argc, char** argv) {
     if (cmd != "run" && cmd != "chat" && cmd != "bench" && cmd != "verify" &&
         cmd != "eval-ppl" && cmd != "serve" && cmd != "build-ane" && cmd != "pull" &&
-        cmd != "doctor" && cmd != "cache" && cmd != "triage" && cmd != "router") {
+        cmd != "transcribe" && cmd != "doctor" && cmd != "cache" && cmd != "triage" &&
+        cmd != "router") {
         std::fprintf(stderr, "Unknown command: %s\n", cmd.c_str());
         print_usage();
         return false;
@@ -405,6 +415,20 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--ane-models") ane_models_dir = next();
             else if (a == "--ane-unaligned") ane_unaligned = true;
             else if (a == "--vision-sock") vision_sock_path = next();
+            else if (a == "--stt" || a.rfind("--stt=", 0) == 0) {
+                if (a == "--stt") {
+                    if (i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-') {
+                        stt_model = argv[++i];
+                    } else {
+                        stt_model = "auto";
+                    }
+                } else {
+                    stt_model = a.substr(6);
+                }
+                stt_explicit = true;
+            }
+            else if (a == "--language" || a == "--lang") stt_language = next();
+            else if (a == "--mode") stt_mode = next();
             else if (a == "--dyn-prec") {
                 dyn_prec_mode = next();
                 dyn_prec_explicit = true;
@@ -508,7 +532,10 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (cmd == "cache" && cache_subcmd.empty() && !a.empty() && a[0] != '-') {
                 cache_subcmd = a;
             }
-            else if (cmd != "cache" && cmd != "doctor" && cmd != "router" &&
+            else if (cmd == "transcribe" && stt_audio_path.empty() && !a.empty() && a[0] != '-') {
+                stt_audio_path = a;
+            }
+            else if (cmd != "cache" && cmd != "doctor" && cmd != "router" && cmd != "transcribe" &&
                      model_dir.empty() && !a.empty() && a[0] != '-') {
                 model_dir = a;
             }
@@ -570,6 +597,27 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
         if (model_dir.empty()) {
             std::fprintf(stderr, "Error: `mometal pull` requires <org/repo|alias> (e.g. `mometal pull qwen4`).\n");
             return false;
+        }
+        return true;
+    }
+    if (cmd == "transcribe") {
+        if (stt_audio_path.empty()) {
+            std::fprintf(stderr, "Error: `mometal transcribe` requires <audio.wav> (e.g. `mometal transcribe clip.wav`).\n");
+            return false;
+        }
+        stt_audio_path = expand_tilde(stt_audio_path);
+        if (stt_mode != "clean" && stt_mode != "verbatim") {
+            std::fprintf(stderr, "Error: --mode must be 'clean' or 'verbatim' (got '%s').\n", stt_mode.c_str());
+            return false;
+        }
+        if (max_tokens <= 0) max_tokens = 512;
+        if (!model_dir.empty()) {
+            try {
+                model_dir = resolve_model_spec(model_dir, /*require_config=*/true);
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "Error: %s\n", ex.what());
+                return false;
+            }
         }
         return true;
     }

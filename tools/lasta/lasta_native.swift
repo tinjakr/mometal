@@ -1048,6 +1048,24 @@ func collectVisibleWindowsAllDisplays(maxWindows: Int = 30) -> [[String: Any]] {
     return out
 }
 
+func collectOtherSpaceRunningApps(excludingPids: Set<Int>) -> [String] {
+    let ownPid = ProcessInfo.processInfo.processIdentifier
+    var seen = Set<String>()
+    var out: [String] = []
+    for app in NSWorkspace.shared.runningApplications {
+        guard app.activationPolicy == .regular,
+              !app.isTerminated,
+              app.processIdentifier != ownPid else { continue }
+        let pid = Int(app.processIdentifier)
+        if excludingPids.contains(pid) { continue }
+        guard let name = app.localizedName, !name.isEmpty else { continue }
+        if seen.insert(name).inserted {
+            out.append(name)
+        }
+    }
+    return out.sorted()
+}
+
 private func normName(_ s: String) -> String {
     s.lowercased().filter { $0.isLetter || $0.isNumber }
 }
@@ -1416,21 +1434,56 @@ private func executeAppAction(_ action: [String: Any]) -> [String: Any] {
         return ["ok": ok, "action": "open_url", "url": u.absoluteString]
 
     case "window_list":
-        return ["ok": true, "action": "window_list", "windows": collectVisibleWindowsAllDisplays()]
-
-    case "window_focus", "window_close", "window_minimize", "window_fill":
         let wins = collectVisibleWindowsAllDisplays()
-        let matched: [String: Any]?
+        let visiblePids = Set(wins.compactMap { $0["pid"] as? Int })
+        let otherApps = collectOtherSpaceRunningApps(excludingPids: visiblePids)
+        return ["ok": true, "action": "window_list", "windows": wins, "other_running_apps": otherApps]
+
+    case "window_focus", "window_close", "window_minimize", "window_fill", "window_fullscreen":
+        let wins = collectVisibleWindowsAllDisplays()
+        var matched: [String: Any]? = nil
         if !target.isEmpty {
-            matched = wins.max {
-                scoreAppMatch(query: target, candidate: ($0["app"] as? String ?? "") + " " + ($0["title"] as? String ?? ""))
-                    < scoreAppMatch(query: target, candidate: ($1["app"] as? String ?? "") + " " + ($1["title"] as? String ?? ""))
+            var bestWin: [String: Any]? = nil
+            var bestScore = 0
+            for w in wins {
+                let appS = (w["app"] as? String) ?? ""
+                let titleS = (w["title"] as? String) ?? ""
+                let sc = max(
+                    scoreAppMatch(query: target, candidate: appS),
+                    scoreAppMatch(query: target, candidate: appS + " " + titleS)
+                )
+                if sc > bestScore {
+                    bestScore = sc
+                    bestWin = w
+                }
+            }
+            if bestScore >= 50 {
+                matched = bestWin
+            } else if let running = findRunningApp(named: target) {
+                running.unhide()
+                running.activate(options: [.activateAllWindows])
+                if op == "window_focus" {
+                    return [
+                        "ok": true,
+                        "action": op,
+                        "app": running.localizedName ?? target,
+                        "pid": Int(running.processIdentifier),
+                        "switched_space": true
+                    ]
+                }
+                matched = ["pid": Int(running.processIdentifier), "app": running.localizedName ?? target]
+            } else {
+                return ["ok": false, "error": "No running window or app matching '\(target)'"]
             }
         } else {
             let fp = Int(frontmostAppInfo().pid)
             matched = wins.first { ($0["pid"] as? Int) == fp } ?? wins.first
         }
         guard let winInfo = matched, let pid = winInfo["pid"] as? Int else {
+            if op == "window_fullscreen" && target.isEmpty {
+                let hk = postHotkey(keys: ["ctrl", "cmd", "f"])
+                return ["ok": (hk["ok"] as? Bool) == true, "action": op, "app": frontmostAppInfo().name, "via": "hotkey"]
+            }
             return ["ok": false, "error": "No matching window found"]
         }
         guard AXIsProcessTrusted() else { return ["ok": false, "error": "Accessibility permission required"] }
@@ -1443,6 +1496,11 @@ private func executeAppAction(_ action: [String: Any]) -> [String: Any] {
         guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &wRef) == .success ||
               AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &wRef) == .success,
               let rawW = wRef else {
+            if op == "window_fullscreen" {
+                usleep(40_000)
+                let hk = postHotkey(keys: ["ctrl", "cmd", "f"])
+                return ["ok": (hk["ok"] as? Bool) == true, "action": op, "app": (winInfo["app"] as? String) ?? "", "via": "hotkey"]
+            }
             return ["ok": op == "window_focus", "action": op, "app": (winInfo["app"] as? String) ?? ""]
         }
         let axWin = withAxTimeout(rawW as! AXUIElement)
@@ -1462,7 +1520,31 @@ private func executeAppAction(_ action: [String: Any]) -> [String: Any] {
             }
             return ["ok": false, "error": "Window has no close button"]
         }
-        // window_fill: resize to NSScreen.visibleFrame (never ambiguous AXFullScreen!)
+        if op == "window_fullscreen" {
+            let mode = (action["mode"] as? String ?? "toggle").lowercased()
+            var fsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success,
+               let curFS = (fsRef as? NSNumber)?.boolValue {
+                if (mode == "on" && curFS) || (mode == "off" && !curFS) {
+                    return ["ok": true, "action": op, "app": (winInfo["app"] as? String) ?? "", "fullscreen": curFS]
+                }
+                let wantFS = (mode == "on") ? true : ((mode == "off") ? false : !curFS)
+                let nextFS: CFBoolean = wantFS ? kCFBooleanTrue : kCFBooleanFalse
+                if AXUIElementSetAttributeValue(axWin, "AXFullScreen" as CFString, nextFS) == .success {
+                    return ["ok": true, "action": op, "app": (winInfo["app"] as? String) ?? "", "fullscreen": wantFS]
+                }
+            }
+            var fsBtnRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axWin, "AXFullScreenButton" as CFString, &fsBtnRef) == .success, let b = fsBtnRef {
+                if AXUIElementPerformAction(withAxTimeout(b as! AXUIElement), kAXPressAction as CFString) == .success {
+                    return ["ok": true, "action": op, "app": (winInfo["app"] as? String) ?? ""]
+                }
+            }
+            usleep(40_000)
+            let hk = postHotkey(keys: ["ctrl", "cmd", "f"])
+            return ["ok": (hk["ok"] as? Bool) == true, "action": op, "app": (winInfo["app"] as? String) ?? "", "via": "hotkey"]
+        }
+        // window_fill: resize to NSScreen.visibleFrame (desktop-filling without entering macOS Spaces full screen)
         let dispID = CGDirectDisplayID((winInfo["display_id"] as? Int) ?? Int(CGMainDisplayID()))
         let geom = displayGeometry(for: dispID)
         var targetRect = geom.bounds
