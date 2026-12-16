@@ -1,0 +1,12 @@
+build/
+build-*/
+__pycache__/
+*.pyc
+*.dSYM/
+.DS_Store
+.vscode/
+.idea/
+compile_commands.json
+benchmarks/out/
+benchmarks/engines/
+tools/lasta/lasta-native

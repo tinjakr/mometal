@@ -1,0 +1,8 @@
+#include "version.hpp"
+
+namespace mi {
+
+const char* mometal_version() noexcept { return "@PROJECT_VERSION@"; }
+const char* mometal_git_hash() noexcept { return "@MOMETAL_GIT_HASH@"; }
+
+} // namespace mi

@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Release build, lint, host tests & paravirtual GPU probe (macOS 15)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Metal offline toolchain
+        run: |
+          if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+          clang --version
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+      - name: Run repository & binary hygiene lint
+        run: python3 scripts/check_lint.py
+
+      - name: Run host tests by CTest label
+        run: ctest --test-dir build -L host --output-on-failure
+
+      - name: Probe paravirtual Metal device + GPU CTests
+        run: python3 scripts/probe_ci_metal.py --build-dir build --fail-on-gpu-error
+
+  asan-ubsan-host:
+    name: ASan + UBSan host tests (macOS 15)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Metal offline toolchain
+        run: |
+          if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Configure ASan/UBSan
+        run: |
+          cmake -B build-san -DCMAKE_BUILD_TYPE=Debug -DMOMETAL_ENABLE_LTO=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_OBJCXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build host test binaries
+        run: |
+          cmake --build build-san -j"$(sysctl -n hw.ncpu)" --target \
+            test_host_core test_host_speculation test_v2_invariants test_config_bind \
+            test_serve_defaults test_wave6_host test_m2_server_host test_m2_sched_host \
+            test_m2_budget_host test_m2_fuzz_host test_m5_depth_host test_qwen4_ple
+
+      - name: Run host tests under ASan/UBSan
+        run: ctest --test-dir build-san -L host --output-on-failure
