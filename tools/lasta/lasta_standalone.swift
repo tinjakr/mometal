@@ -371,10 +371,13 @@ func formatMometalBootError(
         lowerLog.contains("failed to open")
     if looksLikeMissingModel {
         let logNote = logPath.map { "\n\nServer log: \($0)" } ?? ""
+        let ramGB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        let recSpec = (ramGB > 0 && ramGB < 20) ? "qwen3.5-9b" : modelAlias
+        let qtipHint = (ramGB >= 20 && ramGB < 28 && recSpec == "qwen4") ? " --qtip-moe fisher_c" : ""
         return BootErrorGuidance(
             title: "No Local Model Found for '\(modelAlias)'",
-            detail: "mometal started but could not locate local weights for '\(modelAlias)'. Download a checkpoint first, then relaunch Lasta.\(logNote)",
-            suggestedCommand: "hf download mlx-community/Qwen4-35B-A3B-4bit && ./build/mometal serve \(modelAlias) --host \(host) --port \(port) --ane-unaligned"
+            detail: "mometal started but could not locate local weights for '\(modelAlias)'. Download a checkpoint first (zero Python required), then relaunch Lasta.\(logNote)",
+            suggestedCommand: "mometal pull \(recSpec) && mometal serve \(recSpec) --host \(host) --port \(port)\(qtipHint)"
         )
     }
 
@@ -1700,7 +1703,7 @@ func runLastaSelfTests() -> Int32 {
     let errNoBin = formatMometalBootError(errorDescription: "mometal binary not found", logTail: "", logPath: nil, modelAlias: "qwen4", host: "127.0.0.1", port: 8089)
     expect(errNoBin.title.contains("Binary Not Found") && errNoBin.suggestedCommand.contains("cmake --build"), "boot error missing binary")
     let errNoModel = formatMometalBootError(errorDescription: "mometal exited early (code=1)", logTail: "Error: model not found in HF cache", logPath: "/tmp/x.log", modelAlias: "qwen4", host: "127.0.0.1", port: 8089)
-    expect(errNoModel.title.contains("No Local Model") && errNoModel.suggestedCommand.contains("hf download"), "boot error missing model")
+    expect(errNoModel.title.contains("No Local Model") && errNoModel.suggestedCommand.contains("mometal pull"), "boot error missing model")
     let errGeneric = formatMometalBootError(errorDescription: "timed out", logTail: "line1\nline2", logPath: "/tmp/y.log", modelAlias: "qwen4", host: "127.0.0.1", port: 8089)
     expect(errGeneric.title.contains("Unavailable") && errGeneric.detail.contains("line2"), "boot error generic tail")
 

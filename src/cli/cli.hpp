@@ -28,6 +28,7 @@ struct Cli : CliOptions {
 
     ModelLoadConfig make_load_config() const;
     int build_ane();
+    int pull_cmd();
     int doctor();
     int cache_cmd();
     int triage();

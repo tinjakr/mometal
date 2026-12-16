@@ -29,10 +29,18 @@
 ## Quick Start
 
 ### Prerequisites
-- macOS 14.2+ on Apple Silicon (M1–M4)
-- `mometal` built (`cmake --build build --target mometal -j`) + a local multimodal model (e.g. `Qwen4-35B-A3B-4bit`)
+- macOS 15.0+ on Apple Silicon (M1–M4)
+- `mometal` built (`cmake --build build --target mometal -j`) + a local multimodal model pulled via `mometal pull`:
+  - **32 GB+ Mac:** `mometal pull qwen4` (`Qwen4-35B-A3B-4bit`, ~19.3 GB; optional `mometal pull qwen4-dflash`)
+  - **24 GB Mac:** `mometal pull qwen4` + `--qtip-moe fisher_c` (~14.4 GB mapped)
+  - **8–16 GB Mac:** `mometal pull qwen3.5-9b` (~5.6 GB) or `mometal pull qwen3.5-4b` (~2.8 GB) — full vision + tools via `BlockGraphModel`
 - Build-time tools for WebRTC AEC3: `brew install meson ninja abseil` *(runtime `.app` bundle has zero Homebrew dependencies)*
-- **Optional** for Push-to-Talk, Always-Listening, & Live Captions: any local OpenAI-compatible `/v1/audio/transcriptions` STT server on `:8091` (e.g. `speech-server` with Parakeet-TDT-v3, `whisper.cpp`, or `mlx-whisper`). Text HUD (`⌥Space`), vision, annotations, and OS tools work out of the box without STT.
+- **Optional** for Push-to-Talk, Always-Listening, & Live Captions — 1-line Homebrew install of local ANE Parakeet-TDT-v3 STT (`speech-server`):
+  ```bash
+  brew install speech
+  speech-server --port 8091
+  ```
+  *(Any OpenAI-compatible `/v1/audio/transcriptions` server such as `whisper-server` or `mlx-whisper` also works via `LASTA_SPEECH_URL`. Text HUD `⌥Space`, vision, annotations, and OS tools work out of the box without STT.)*
 
 ### Build `Lasta.app` (and optional `.dmg`)
 
@@ -40,7 +48,7 @@
 # Build portable build/Lasta.app (auto-bundles Abseil dylibs into Contents/Frameworks)
 bash tools/lasta/build_app.sh
 
-# Embed build/mometal inside Lasta.app and package build/Lasta.dmg
+# Embed build/mometal + 7 companion .metallib shaders inside Lasta.app and package build/Lasta.dmg
 bash tools/lasta/build_app.sh --bundle-mometal --dmg
 ```
 

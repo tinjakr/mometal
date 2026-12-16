@@ -364,6 +364,22 @@ int main() {
                   "smc_ess_rejects_gt_1");
             check(!parse_cli_args_helper({"mometal", "bench", mdir, "--smc-particles", "8", "--concurrency", "4"}, bad_combo),
                   "smc_particles_rejects_concurrency_gt_1");
+
+            // `mometal pull` CLI parsing & built-in model aliases
+            mi::CliOptions pull_ok;
+            check(parse_cli_args_helper({"mometal", "pull", "qwen3.5-9b", "--revision", "main", "--file", "config.json"}, pull_ok) &&
+                  pull_ok.model_dir == "qwen3.5-9b" &&
+                  pull_ok.pull_revision == "main" &&
+                  pull_ok.pull_file_filter == "config.json",
+                  "pull_cli_args_valid");
+            mi::CliOptions pull_missing;
+            check(!parse_cli_args_helper({"mometal", "pull"}, pull_missing),
+                  "pull_rejects_missing_spec");
+            check(mi::expand_model_alias("qwen4") == "mlx-community/Qwen4-35B-A3B-4bit" &&
+                  mi::expand_model_alias("qwen4-dflash") == "RadixArk/Qwen4-35B-A3B-Dflash2" &&
+                  mi::expand_model_alias("qwen3.5-9b") == "mlx-community/Qwen3.5-9B-MLX-4bit" &&
+                  mi::expand_model_alias("qwen3.5-4b") == "mlx-community/Qwen3.5-4B-MLX-4bit",
+                  "model_aliases_expand");
         }
     }
 

@@ -24,7 +24,10 @@ inline std::string expand_tilde(const std::string& p) {
 
 inline std::string expand_model_alias(const std::string& spec) {
     if (spec == "qwen4") return "mlx-community/Qwen4-35B-A3B-4bit";
+    if (spec == "qwen4-dflash") return "RadixArk/Qwen4-35B-A3B-Dflash2";
     if (spec == "qwen3.8" || spec == "qwen38") return "mlx-community/Qwen3.8-27B-4bit";
+    if (spec == "qwen3.5-9b" || spec == "qwen35-9b") return "mlx-community/Qwen3.5-9B-MLX-4bit";
+    if (spec == "qwen3.5-4b" || spec == "qwen35-4b") return "mlx-community/Qwen3.5-4B-MLX-4bit";
     return spec;
 }
 
@@ -142,7 +145,7 @@ inline std::string resolve_model_spec(const std::string& raw_spec, bool require_
     std::error_code lec;
     if (!was_alias && fs::is_directory(expanded, lec) && !lec) return expanded;
 
-    throw std::runtime_error("Model '" + spec + "' not found locally. Download with:\n  hf download " + spec);
+    throw std::runtime_error("Model '" + spec + "' not found locally. Download with:\n  mometal pull " + raw_spec);
 }
 
 inline std::string default_model_id(const std::string& model_dir) {

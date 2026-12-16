@@ -10,6 +10,7 @@ mometal bench     [<model>] [options]   # Prefill & decode benchmark
 mometal eval-ppl  [<model>] --tokens-file <csv> [--prefix-len 256] [--full-vocab-kl] [--compare-ane] [--save-ref | --eval-ref]
 mometal verify    [<model>] --tokens 1,2,3 [--top 10]
 mometal build-ane [<model>] [--out <dir>] [--format auto|w8a8|f16|i8] [--ane-rows N] [--workers N]
+mometal pull      <org/repo|alias> [--revision REV] [--file NAME]
 mometal doctor    [--json] [--memory-budget-mb N]
 mometal cache     ls|rm [--cache-dir <dir>] [--all]
 mometal triage    <model_dir|file.gguf> [--json]
@@ -17,7 +18,7 @@ mometal router    --route id=spec [--route ...] [--max-resident N] [--host 127.0
 mometal -V | --version | -h | --help
 ```
 
-`<model>` accepts a local directory (safetensors or GGUF), a single `.gguf` file, a locally cached HuggingFace `org/repo` (`$HF_HUB_CACHE` / `~/.cache/huggingface/hub` / `~/models`), or a short alias (`qwen4`, `qwen3.8`). It can be passed positionally or via `-m` / `--model`.
+`<model>` accepts a local directory (safetensors or GGUF), a single `.gguf` file, a locally cached HuggingFace `org/repo` (`$HF_HUB_CACHE` / `~/.cache/huggingface/hub` / `~/models`), or a short alias (`qwen4`, `qwen4-dflash`, `qwen3.8`, `qwen3.5-9b`, `qwen3.5-4b`). It can be passed positionally or via `-m` / `--model`.
 
 ## CLI Flags
 
@@ -105,7 +106,7 @@ All runtime environment reads are centralized in `src/core/options.cpp` (`getenv
 - `MOMETAL_POWER_SAVE_WAIT=1`: Use power-saving wait instead of spin-wait for GPU completion.
 - `MI_ALLOW_LOCAL_IMAGE_PATHS=1`: Allow loading local filesystem image paths in multimodal API requests (`data:` base64 URIs always work).
 - `MI_LOCAL_IMAGE_ROOT`: Optional root directory confinement when `MI_ALLOW_LOCAL_IMAGE_PATHS=1` is enabled.
-- `HF_HUB_CACHE` / `HF_HOME`: Respected when resolving `org/repo` model specs.
+- `HF_HUB_CACHE` / `HF_HOME` / `HF_TOKEN`: Respected by `mometal pull` and when resolving `org/repo` model specs.
 
 ### Developer, Profiling & Reference Test Options
 - `MOMETAL_FAST_LMHEAD`: Override `FastLmHead` mode (`off|auto|slc_q2|slc_q4|hq_q2|hq_q4`).

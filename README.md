@@ -44,14 +44,20 @@ Optional system install (`mometal` + precompiled shaders into `/usr/local`):
 make install
 ```
 
-### 2. Download a Checkpoint
+### 2. Download a Checkpoint (Zero Python Required)
 
-`mometal` runs local MLX safetensors directories, GGUF files/directories, cached HuggingFace `org/repo` specs, and built-in aliases (`qwen4`, `qwen3.8`):
+`mometal` includes a built-in resumable HuggingFace downloader (`mometal pull`, backed by macOS `NSURLSession`) and also resolves any local safetensors/GGUF directory, single `.gguf` file, cached `org/repo`, or built-in alias (`qwen4`, `qwen4-dflash`, `qwen3.8`, `qwen3.5-9b`, `qwen3.5-4b`):
 
 ```bash
-# Example: Qwen4-35B-A3B + DFlash 2 drafter
-hf download mlx-community/Qwen4-35B-A3B-4bit
-hf download RadixArk/Qwen4-35B-A3B-Dflash2
+# 32 GB+ Mac (or 24 GB Mac with --qtip-moe fisher_c): Qwen4-35B-A3B + DFlash 2 drafter
+./build/mometal pull qwen4
+./build/mometal pull qwen4-dflash
+
+# 16 GB Mac (or 8 GB Mac with qwen3.5-4b): multimodal Vision + tools via BlockGraphModel
+./build/mometal pull qwen3.5-9b
+
+# Or any HuggingFace safetensors / GGUF repo directly:
+./build/mometal pull <org/repo> [--file <model.gguf>]
 ```
 
 ### 3. Run, Benchmark, or Serve
@@ -102,6 +108,9 @@ When binding a non-loopback address (`--host 0.0.0.0`), always configure `--api-
 # Build portable Lasta.app (with embedded mometal + WebRTC AEC3) and Lasta.dmg
 brew install meson ninja abseil          # build-time only; runtime .app is self-contained
 bash tools/lasta/build_app.sh --bundle-mometal --dmg
+
+# Optional: local ANE speech-to-text for Push-to-Talk, Always-Listening & Live Captions
+brew install speech && speech-server --port 8091
 
 # Check macOS permissions & local services, then launch
 ./build/Lasta.app/Contents/MacOS/Lasta --doctor

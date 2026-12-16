@@ -35,13 +35,15 @@ inline void print_usage() {
         "  mometal eval-ppl  [<model>] [--model <dir|file.gguf|org/repo|alias>] --tokens-file <path> [--prefix-len 256] [--eval-score-tokens N] [--full-vocab-kl] [--compare-ane] [--save-ref <file> | --eval-ref <file>]\n"
         "  mometal build-ane [<model>] [--model <dir|file.gguf|org/repo|alias>] [--out <dir>] [--format auto|w8a8|f16|i8] [--ane-rows N] [--workers N]\n"
         "                    (Qwen4 input-projection packs; auto = w8a8 on M4+, f16 on M1-M3)\n"
+        "  mometal pull      <org/repo|alias> [--revision REV] [--file NAME]\n"
+        "                    (native zero-Python download into ~/.cache/huggingface/hub)\n"
         "  mometal doctor    [--json] [--memory-budget-mb N]\n"
         "  mometal cache     ls|rm [--cache-dir <dir>] [--all]\n"
         "  mometal triage    <model_dir|file.gguf> [--json]\n"
         "  mometal router    --route id=spec [--route ...] [--max-resident N] [--host 127.0.0.1] [--port 8089] [--cors-origin ORIGIN] [--api-key KEY]\n"
         "  mometal -V | --version | -h | --help\n\n"
         "Model specs:\n"
-        "  Local safetensors/GGUF directory, single .gguf file, HuggingFace repo ID cached locally (org/repo), or alias (qwen4, qwen3.8).\n\n"
+        "  Local safetensors/GGUF directory, single .gguf file, HuggingFace repo ID cached locally (org/repo), or alias (qwen4, qwen4-dflash, qwen3.8, qwen3.5-9b, qwen3.5-4b).\n\n"
         "Options:\n"
         "  -m, --model SPEC       Model directory, single .gguf file, cached HuggingFace org/repo, or alias (also accepted positionally)\n"
         "  -p, --prompt TEXT      Prompt text (run)\n"
@@ -263,6 +265,8 @@ struct CliOptions {
     int max_resident = 1;
     std::string self_exe_path = "mometal";
     std::string cache_subcmd;
+    std::string pull_revision = "main";
+    std::string pull_file_filter;
     uint64_t memory_budget_mb = 0;
     bool show_help = false;
     int kv_bits = 8;
@@ -323,7 +327,7 @@ struct CliOptions {
 
 inline bool CliOptions::parse_args(int argc, char** argv) {
     if (cmd != "run" && cmd != "chat" && cmd != "bench" && cmd != "verify" &&
-        cmd != "eval-ppl" && cmd != "serve" && cmd != "build-ane" &&
+        cmd != "eval-ppl" && cmd != "serve" && cmd != "build-ane" && cmd != "pull" &&
         cmd != "doctor" && cmd != "cache" && cmd != "triage" && cmd != "router") {
         std::fprintf(stderr, "Unknown command: %s\n", cmd.c_str());
         print_usage();
@@ -486,6 +490,8 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
             else if (a == "--dispatch-log") { dispatch_log_path = next(); checked_metal = true; }
             else if (a == "--json") json_output = true;
             else if (a == "--all") cache_rm_all = true;
+            else if (a == "--revision") pull_revision = next();
+            else if (a == "--file") pull_file_filter = next();
             else if (a == "--invariant") invariant_mode = true;
             else if (a == "--route") router_routes.push_back(next());
             else if (a == "--max-resident") max_resident = parse_strict_int(next(), a);
@@ -554,6 +560,13 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
         return true;
     }
     if (cmd == "doctor") {
+        return true;
+    }
+    if (cmd == "pull") {
+        if (model_dir.empty()) {
+            std::fprintf(stderr, "Error: `mometal pull` requires <org/repo|alias> (e.g. `mometal pull qwen4`).\n");
+            return false;
+        }
         return true;
     }
     if (cmd == "triage") {

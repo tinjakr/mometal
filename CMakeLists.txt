@@ -80,6 +80,7 @@ add_library(mometal_runtime STATIC
     src/core/fast_lmhead_cache.mm
     src/core/qtip_moe_cache.mm
     src/core/smc_controller.mm
+    src/core/hf_pull.mm
     src/core/metal_ctx.mm
     src/core/vision.mm
     src/ane/ane_runtime.mm

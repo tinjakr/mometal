@@ -40,9 +40,12 @@ BIN_PATH="${MACOS_DIR}/Lasta"
 PLIST_PATH="${APP_DIR}/Contents/Info.plist"
 ICON_SRC="${SCRIPT_DIR}/AppIcon.icns"
 
-if [[ ! -f "${AEC_LIB}" ]] || [[ "${AEC_BRIDGE}" -nt "${AEC_LIB}" ]]; then
-  echo "[build_app] Building liblasta_aec3.a..."
-  bash "${SCRIPT_DIR}/build_aec3.sh"
+MACOS_MIN="${LASTA_MACOS_MIN:-15.0}"
+
+if [[ ! -f "${AEC_LIB}" ]] || [[ "${AEC_BRIDGE}" -nt "${AEC_LIB}" ]] || [[ "${SCRIPT_DIR}/build_aec3.sh" -nt "${AEC_LIB}" ]]; then
+  echo "[build_app] Building liblasta_aec3.a (macOS ${MACOS_MIN}+)..."
+  rm -rf "${REPO_ROOT}/build/lasta-aec3/meson-build"
+  LASTA_MACOS_MIN="${MACOS_MIN}" bash "${SCRIPT_DIR}/build_aec3.sh"
 fi
 
 rm -rf "${FW_DIR}" "${RES_DIR}"
@@ -107,8 +110,9 @@ ABSL_FLAGS=(
   -labsl_synchronization
 )
 
-echo "[build_app] Compiling 13 Swift modules -> ${BIN_PATH}..."
+echo "[build_app] Compiling 13 Swift modules (arm64-apple-macos${MACOS_MIN}) -> ${BIN_PATH}..."
 swiftc -O -parse-as-library \
+  -target "arm64-apple-macos${MACOS_MIN}" \
   -import-objc-header "${AEC_HDR}" \
   "${FW_FLAGS[@]}" \
   "${SWIFT_SOURCES[@]}" \
@@ -178,7 +182,27 @@ if [[ "${BUNDLE_MOMETAL}" -eq 1 ]]; then
   fi
   cp -f "${MOMETAL_BIN}" "${MACOS_DIR}/mometal"
   chmod +x "${MACOS_DIR}/mometal"
-  echo "[build_app] Bundled mometal into ${MACOS_DIR}/mometal"
+  # Bundle all 7 companion precompiled .metallib shader libraries in canonical Contents/Resources/shaders/
+  # so QTIP-MoE, FastLmHead, ANE-Split v2, and BlockGraphModel models work standalone in /Applications/Lasta.app.
+  SHADER_RES_DIR="${RES_DIR}/shaders"
+  mkdir -p "${SHADER_RES_DIR}"
+  COMPANION_LIBS=(
+    universal_linear_m30.metallib
+    universal_moe_m30.metallib
+    block_gate2_m30.metallib
+    ane_dyn_split_m30.metallib
+    fast_lmhead_m30.metallib
+    qtip_moe_m30.metallib
+    smc_twist_m30.metallib
+  )
+  COPIED_LIBS=0
+  for lib in "${COMPANION_LIBS[@]}"; do
+    if [[ -f "${REPO_ROOT}/build/${lib}" ]]; then
+      cp -f "${REPO_ROOT}/build/${lib}" "${SHADER_RES_DIR}/${lib}"
+      COPIED_LIBS=$((COPIED_LIBS + 1))
+    fi
+  done
+  echo "[build_app] Bundled mometal + ${COPIED_LIBS}/${#COMPANION_LIBS[@]} companion .metallib shaders"
 fi
 
 cat <<'EOF' > "${PLIST_PATH}"
@@ -203,7 +227,7 @@ cat <<'EOF' > "${PLIST_PATH}"
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.2</string>
+    <string>15.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>

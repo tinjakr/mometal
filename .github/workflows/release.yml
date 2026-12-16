@@ -1,0 +1,84 @@
+name: Release (macOS arm64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional, e.g. v2.0.0; defaults to git ref)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build macOS 15+ arm64 release (mometal tarball + Lasta.dmg)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Metal offline toolchain
+        run: |
+          if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+          swiftc --version
+
+      - name: Install Lasta AEC3 build-time dependencies
+        run: brew install meson ninja abseil
+
+      - name: Configure and build mometal (macOS 15.0+)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+      - name: Verify lint & host tests
+        run: |
+          python3 scripts/check_lint.py
+          ctest --test-dir build -L host --output-on-failure
+
+      - name: Package mometal release tarball & Homebrew formula
+        run: |
+          python3 scripts/package_release.py --out-dir dist --json
+          ls -lh dist/
+
+      - name: Build portable Lasta.app + Lasta.dmg (macOS 15.0+)
+        run: |
+          LASTA_MACOS_MIN=15.0 bash tools/lasta/build_app.sh --bundle-mometal --dmg
+          ./build/Lasta.app/Contents/MacOS/Lasta --self-test
+          cp -f build/Lasta.dmg dist/Lasta.dmg
+          shasum -a 256 dist/*.tar.gz dist/Lasta.dmg > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Audit deployment targets & dylib hygiene
+        run: |
+          otool -l build/mometal | grep -A3 LC_BUILD_VERSION
+          otool -l build/Lasta.app/Contents/MacOS/Lasta | grep -A3 LC_BUILD_VERSION
+          if otool -L build/Lasta.app/Contents/MacOS/Lasta build/Lasta.app/Contents/Frameworks/*.dylib build/Lasta.app/Contents/MacOS/mometal | grep -E '/opt/homebrew|/usr/local'; then
+            echo "ERROR: non-system dylib leak detected in Lasta.app!" >&2
+            exit 1
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mometal-lasta-macos-arm64
+          path: dist/*
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/Lasta.dmg
+            dist/mometal.rb
+            dist/SHA256SUMS.txt

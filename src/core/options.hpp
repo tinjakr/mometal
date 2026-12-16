@@ -28,6 +28,7 @@ enum class OptionType : uint8_t {
     X(TmpDir,                  "TMPDIR",                     String, Public, "", "Temporary directory") \
     X(HfHubCache,              "HF_HUB_CACHE",               String, Public, "", "Hugging Face Hub cache directory") \
     X(HfHome,                  "HF_HOME",                    String, Public, "", "Hugging Face home directory") \
+    X(HfToken,                 "HF_TOKEN",                   String, Public, "", "Hugging Face bearer token for gated/private repos") \
     X(ApiKey,                  "MOMETAL_API_KEY",            String, Public, "--api-key", "Bearer/API key required by HTTP server") \
     X(TileCacheDir,            "MOMETAL_TILE_CACHE_DIR",     String, Public, "", "Directory for tile Q4 cache files") \
     X(PsoCacheDir,             "MOMETAL_PSO_CACHE_DIR",      String, Public, "", "Directory for Metal binary archive PSO cache") \

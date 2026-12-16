@@ -923,10 +923,12 @@ static std::vector<EmbeddedTreePair> build_embedded_tree_pairs(const std::string
         if (!exe_d.empty()) {
             push_pair(exe_d + "/shaders", exe_d + "/shaders");
             push_pair(exe_d, exe_d);
+            push_pair(exe_d + "/../Resources/shaders", exe_d + "/../Resources/shaders");
             push_pair(exe_d + "/../share/mometal/shaders", exe_d + "/../share/mometal/shaders");
         }
     } else {
         if (!exe_d.empty()) {
+            push_pair(exe_d + "/../Resources/shaders", exe_d + "/../Resources/shaders");
             push_pair(exe_d + "/../share/mometal/shaders", exe_d + "/../share/mometal/shaders");
             push_pair(exe_d + "/shaders", exe_d + "/shaders");
             push_pair(exe_d, exe_d);

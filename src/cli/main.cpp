@@ -9,6 +9,7 @@
 #include "exec/ir.hpp"
 #include "gguf.hpp"
 #include "hal/checked_metal.hpp"
+#include "hf_pull.hpp"
 #include "json.hpp"
 #include "output_fsm.hpp"
 #include "prefix_cache.hpp"
@@ -411,6 +412,14 @@ int Cli::triage() {
     const bool ready = config_ok && !ckpt.tensors.empty() && bind_checked && bind_ok;
     return emit_report("safetensors", ckpt.model_type, arch, config_ok, config_err, ckpt.tensors.size(),
                        bind_checked, bind_ok, missing_n, unbound_n, mismatch_n, bind_err, ready);
+}
+
+int Cli::pull_cmd() {
+    HfPullOptions opts;
+    opts.spec = model_dir;
+    opts.revision = pull_revision;
+    opts.file_filter = pull_file_filter;
+    return hf_pull_model(opts);
 }
 
 int Cli::doctor() {
@@ -1553,6 +1562,7 @@ int main(int argc, char** argv) {
             mi::checked_metal::set_enabled(true);
         }
         int rc = (cli.cmd == "build-ane") ? cli.build_ane()
+               : (cli.cmd == "pull") ? cli.pull_cmd()
                : (cli.cmd == "doctor") ? cli.doctor()
                : (cli.cmd == "cache") ? cli.cache_cmd()
                : (cli.cmd == "triage") ? cli.triage()
