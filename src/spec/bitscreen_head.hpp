@@ -47,8 +47,9 @@ public:
         uint32_t bs_vocab    = 0u;    // multiple of 2048
         uint32_t bs_small    = 0u;    // optional smaller table (multiple of 2048, 0 = disabled)
         uint32_t max_batch_p = 1u;    // 1..8
-        bool     need_topk   = false; // compile tfc_df_bs_topk for encode_topk()
-        uint32_t p_mask      = 0u;    // bit (p-1) set to compile score PSO for batch size p; 0 = compile 1..max_batch_p
+        bool     need_topk    = false; // compile tfc_df_bs_topk for encode_topk()
+        uint32_t p_mask       = 0u;    // bit (p-1) set to compile score PSO for batch size p; 0 = compile 1..max_batch_p
+        uint32_t quant_scheme = 0u;    // 0 = Q4_g64 (default), 2 = MLX_Q8_G64
     };
 
     void init(MetalContext& ctx,

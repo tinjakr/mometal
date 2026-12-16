@@ -24,12 +24,13 @@
 #include <string>
 
 #include "safetensors.hpp"
+#include "quant_kind.hpp"
 #include "tile_cache.hpp"
 #include "dyn_prec_moe.hpp"
 
 namespace q4m {
 
-// w uint32 [out, in / 8], scales and biases bf16 [out, in / 64]; stacked experts add a leading dimension E to all three.
+// w uint32 [out, in / 8] (Q4_g64) or [out, in / 4] (Q8_g64), scales and biases bf16 [out, in / 64]; stacked experts add E.
 struct Q4W {
     mi::TensorView w, s, b;
     uint32_t out = 0, in = 0;
@@ -37,9 +38,11 @@ struct Q4W {
     mi::TensorView tile;    // optional lane-interleaved Tile288/Tile272 view from TileQ4Cache
     mi::TileKind tile_kind = mi::TileKind::TILE288;
     uint16_t tile_exp_base0 = 0;
+    mi::QuantKind quant = mi::QuantKind::Q4_G64_MLX;
 
+    bool is_q4() const noexcept { return quant == mi::QuantKind::Q4_G64_MLX; }
     bool is_tile272() const noexcept {
-        return tile.valid() && tile_kind == mi::TileKind::TILE272 && tile_exp_base0 >= 1u && tile_exp_base0 <= 249u;
+        return is_q4() && tile.valid() && tile_kind == mi::TileKind::TILE272 && tile_exp_base0 >= 1u && tile_exp_base0 <= 249u;
     }
 };
 
@@ -49,21 +52,32 @@ inline Q4W load_q4w(const mi::SafetensorsStore& st, const std::string& prefix) {
     q.s = st.get(prefix + ".scales");
     q.b = st.get(prefix + ".biases");
     const auto& sh = q.w.shape;
+    if (q.s.dtype != mi::DType::BF16 || q.b.dtype != mi::DType::BF16) {
+        throw std::runtime_error(prefix + ": expected BF16 scales/biases for Qwen4 affine weight");
+    }
+    uint32_t w_words = 0;
     if (sh.size() == 2) {
         q.out = static_cast<uint32_t>(sh[0]);
-        q.in = static_cast<uint32_t>(sh[1] * 8);
+        w_words = static_cast<uint32_t>(sh[1]);
     } else if (sh.size() == 3) {
         q.experts = static_cast<uint32_t>(sh[0]);
         q.out = static_cast<uint32_t>(sh[1]);
-        q.in = static_cast<uint32_t>(sh[2] * 8);
+        w_words = static_cast<uint32_t>(sh[2]);
     } else {
-        throw std::runtime_error(prefix + ".weight: expected a 2-D or 3-D packed 4-bit weight");
+        throw std::runtime_error(prefix + ".weight: expected a 2-D or 3-D packed affine weight");
     }
-    if (q.s.dtype != mi::DType::BF16 || q.b.dtype != mi::DType::BF16) {
-        throw std::runtime_error(prefix + ": expected BF16 scales/biases for Qwen4 Q4 weight");
-    }
-    if (q.in % 64 != 0 || q.s.shape.back() * 64 != static_cast<int64_t>(q.in)) {
+    const uint32_t in_g64 = static_cast<uint32_t>(q.s.shape.back() * 64);
+    if (in_g64 == 0 || (in_g64 % 64u) != 0u) {
         throw std::runtime_error(prefix + ": scales do not match group size 64");
+    }
+    if (w_words * 8u == in_g64) {
+        q.in = in_g64;
+        q.quant = mi::QuantKind::Q4_G64_MLX;
+    } else if (w_words * 4u == in_g64) {
+        q.in = in_g64;
+        q.quant = mi::QuantKind::MLX_Q8_G64;
+    } else {
+        throw std::runtime_error(prefix + ": weight width does not match Q4_g64 or Q8_g64 scales");
     }
     return q;
 }
@@ -93,7 +107,7 @@ class HyperConn {
 public:
     HyperConn();
     ~HyperConn();
-    void init(id<MTLDevice> dev, const Dims& d);
+    void init(id<MTLDevice> dev, const Dims& d, bool has_q8 = false);
     // h[m, s, :] = e[m, :] for every stream s (the embedding tiled HC times); e float32 [M, D].
     void encode_tile(id<MTLComputeCommandEncoder> enc, id e, id h, uint32_t M);
     // GatedResidual with combine. n = per-stream RMSNorm(h) * norm; t = down(n);

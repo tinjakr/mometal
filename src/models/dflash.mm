@@ -2944,7 +2944,8 @@ DFlashPipelines DFlashEngine::build_pipelines(MetalContext& ctx,
                                               const TensorView& lm_head_w,
                                               const TensorView& lm_head_s,
                                               const TensorView& lm_head_b,
-                                              uint32_t sel_top_k) const {
+                                              uint32_t sel_top_k,
+                                              uint32_t lmh_quant_scheme) const {
     if (!ready_) {
         throw std::runtime_error("DFlashEngine::build_pipelines: engine not ready");
     }
@@ -2978,6 +2979,9 @@ DFlashPipelines DFlashEngine::build_pipelines(MetalContext& ctx,
         o_a8   = o_a8   && a8(dl.o_proj);
     }
     const bool lmh_a8 = (lm_head_w.offset & 7u) == 0u && (lm_head_s.offset & 1u) == 0u && (lm_head_b.offset & 1u) == 0u;
+    const bool lmh_al = (lmh_quant_scheme == 2u)
+        ? ((lm_head_w.offset & 15u) == 0u && (lm_head_s.offset & 1u) == 0u && (lm_head_b.offset & 1u) == 0u)
+        : lmh_a8;
 
     DFlashPipelines p{};
     p.fc_sk   = (ntgt * H >= 12288u) ? 8u : 2u;
@@ -3055,13 +3059,18 @@ DFlashPipelines DFlashEngine::build_pipelines(MetalContext& ctx,
         p.oproj_conv_t288 = mk("dflash_o_proj_conv_fin_add_f16x",
                                {{fc::FC_DIM_D, H}, {fc::FC_DIM_K, Nq}, {fc::FC_CONV_WIDTH, gs}},
                                {{fc::FC_ACT_F16, true}}, h_t288_o);
-        p.lmh_topk_p1   = mk("dflash_lmhead_q4_topk16_p1",
-                             {{fc::FC_DIM_K, H}, {fc::FC_TOP_K, top_k}}, {{fc::FC_ALIGNED16, lmh_a8}}, h_q4);
+        std::vector<std::pair<uint32_t, uint32_t>> lmh_topk_u32 = {{fc::FC_DIM_K, H}, {fc::FC_TOP_K, top_k}};
+        std::vector<std::pair<uint32_t, uint32_t>> lmh_q4_u32   = {{fc::FC_DIM_K, H}};
+        if (lmh_quant_scheme != 0u) {
+            lmh_topk_u32.emplace_back(fc::FC_QUANT_SCHEME, lmh_quant_scheme);
+            lmh_q4_u32.emplace_back(fc::FC_QUANT_SCHEME, lmh_quant_scheme);
+        }
+        p.lmh_topk_p1   = mk("dflash_lmhead_q4_topk16_p1", lmh_topk_u32, {{fc::FC_ALIGNED16, lmh_al}}, h_q4);
         p.attn_p1       = mk("dflash_attn_p1",
                              {{fc::FC_NUM_Q_HEADS, Hq}, {fc::FC_NUM_KV_HEADS, Hkv},
                               {fc::FC_RING_WINDOW, win}, {fc::FC_MASK_MODE, cfg_.is_causal ? 1u : 0u}}, {}, h_tg32);
         p.attn_p2       = mk("dflash_attn_p2", {{fc::FC_NUM_Q_HEADS, Hq}, {fc::FC_HEAD_DIM, Dh}}, {}, h_tg32);
-        p.lmh_q4              = mk("dflash_lmhead_q4_f16x", {{fc::FC_DIM_K, H}}, {{fc::FC_ALIGNED16, lmh_a8}}, h_q4);
+        p.lmh_q4        = mk("dflash_lmhead_q4_f16x", lmh_q4_u32, {{fc::FC_ALIGNED16, lmh_al}}, h_q4);
         p.topk_p1_idx         = mk("dflash_lmhead_topk16_p1_indexed", {{fc::FC_TOP_K, top_k}}, {}, h_tg32);
         p.cand_select         = mk("dflash_candidate_select", {{fc::FC_DIM_N, R}, {fc::FC_TOP_K, top_k}}, {}, h_tg32);
         p.conv_prep_batch     = mk("dflash_conv_prep_batch_f16", {{fc::FC_DIM_D, H}, {fc::FC_CONV_WIDTH, gs}}, {}, h_tg32);

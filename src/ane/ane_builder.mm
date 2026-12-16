@@ -519,7 +519,7 @@ inline float f16_bits_to_scale(uint16_t bits) {
 
 // Pointers into the mmapped shards for one weight matrix. No FP32 copy of the matrix is made.
 struct RawWeightRef {
-    bool is_q4 = false;
+    uint32_t q_bits = 0u;   // 0 = float (F16/BF16/F32), 4 = MLX Q4_g64, 8 = MLX Q8_g64
     DType w_dtype = DType::UNKNOWN;
     DType s_dtype = DType::UNKNOWN;
     DType b_dtype = DType::UNKNOWN;
@@ -558,10 +558,21 @@ bool resolve_weight_ref(const ShardPool& pool,
     };
 
     if (wm.dtype == DType::U32) {
-        // MLX 4-bit packing stores 8 nibbles per uint32, so shape[1] must equal exp_K / 8.
-        if ((exp_K % 8u) != 0u || wm.shape[1] != static_cast<int64_t>(exp_K / 8u)) return false;
-        const size_t exp_w_bytes = static_cast<size_t>(exp_O) * (exp_K >> 1);
-        if (wm.nbytes != exp_w_bytes) return false;
+        // MLX affine packing: 4-bit stores 8 nibbles/u32 (shape[1] == exp_K/8),
+        // 8-bit stores 4 bytes/u32 (shape[1] == exp_K/4).
+        uint32_t bits = 0u;
+        size_t row_bytes = 0u;
+        if ((exp_K % 8u) == 0u && wm.shape[1] == static_cast<int64_t>(exp_K / 8u) &&
+            wm.nbytes == static_cast<size_t>(exp_O) * (exp_K >> 1)) {
+            bits = 4u;
+            row_bytes = exp_K >> 1;
+        } else if ((exp_K % 4u) == 0u && wm.shape[1] == static_cast<int64_t>(exp_K / 4u) &&
+                   wm.nbytes == static_cast<size_t>(exp_O) * exp_K) {
+            bits = 8u;
+            row_bytes = exp_K;
+        } else {
+            return false;
+        }
 
         auto sit = wmap.find(key_prefix + ".scales");
         auto bit = wmap.find(key_prefix + ".biases");
@@ -579,14 +590,14 @@ bool resolve_weight_ref(const ShardPool& pool,
         if (bm.shape != sm.shape) return false;
         if (!is_float_dtype(sm.dtype) || !is_float_dtype(bm.dtype)) return false;
 
-        out.is_q4 = true;
+        out.q_bits = bits;
         out.s_dtype = sm.dtype;
         out.b_dtype = bm.dtype;
         out.s_ptr = reinterpret_cast<const uint8_t*>(ssh->ptr) + sm.data_off;
         out.b_ptr = reinterpret_cast<const uint8_t*>(bsh->ptr) + bm.data_off;
         out.groups_per_row = static_cast<uint32_t>(sm.shape[1]);
         out.gsize = exp_K / out.groups_per_row;
-        out.bytes_per_row = exp_K >> 1;
+        out.bytes_per_row = static_cast<uint32_t>(row_bytes);
         const size_t n_groups = static_cast<size_t>(exp_O) * out.groups_per_row;
         if (sm.nbytes < n_groups * dtype_size(sm.dtype)) return false;
         if (bm.nbytes < n_groups * dtype_size(bm.dtype)) return false;
@@ -609,7 +620,7 @@ inline void dequant_row_slice(const RawWeightRef& w, uint32_t r, uint32_t col0, 
         out_min = out_max = 0.0f;
         return;
     }
-    if (w.is_q4 && (col0 % w.gsize) == 0u && (K % w.gsize) == 0u && (w.gsize & 31u) == 0u) {
+    if (w.q_bits == 4u && (col0 % w.gsize) == 0u && (K % w.gsize) == 0u && (w.gsize & 31u) == 0u) {
 #if defined(__aarch64__) || defined(__ARM_NEON)
         const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
         const uint32_t g0 = col0 / w.gsize;
@@ -670,8 +681,50 @@ inline void dequant_row_slice(const RawWeightRef& w, uint32_t r, uint32_t col0, 
 #endif
     }
 
+    if (w.q_bits == 8u && (col0 % w.gsize) == 0u && (K % w.gsize) == 0u && (w.gsize & 15u) == 0u) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+        const uint32_t g0 = col0 / w.gsize;
+        const uint32_t ng = K / w.gsize;
+        const uint8_t* wr = w.w_ptr + static_cast<size_t>(r) * w.bytes_per_row + static_cast<size_t>(g0) * w.gsize;
+        const size_t s_base = static_cast<size_t>(r) * w.groups_per_row + g0;
+
+        float32x4_t vmn = vdupq_n_f32(1e38f);
+        float32x4_t vmx = vdupq_n_f32(-1e38f);
+
+        for (uint32_t gi = 0; gi < ng; ++gi) {
+            float sc = read_scalar(w.s_ptr, w.s_dtype, s_base + gi);
+            float bi = read_scalar(w.b_ptr, w.b_dtype, s_base + gi);
+            float32x4_t vsc = vdupq_n_f32(sc);
+            float32x4_t vbi = vdupq_n_f32(bi);
+            const uint8_t* gb = wr + static_cast<size_t>(gi) * w.gsize;
+            float* dg = dst + static_cast<size_t>(gi) * w.gsize;
+
+            for (uint32_t off = 0; off < w.gsize; off += 16u) {
+                uint8x16_t raw = vld1q_u8(gb + off);
+                uint16x8_t u0 = vmovl_u8(vget_low_u8(raw));
+                uint16x8_t u1 = vmovl_u8(vget_high_u8(raw));
+
+                float32x4_t f0 = vfmaq_f32(vbi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(u0))),  vsc);
+                float32x4_t f1 = vfmaq_f32(vbi, vcvtq_f32_u32(vmovl_u16(vget_high_u16(u0))), vsc);
+                float32x4_t f2 = vfmaq_f32(vbi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(u1))),  vsc);
+                float32x4_t f3 = vfmaq_f32(vbi, vcvtq_f32_u32(vmovl_u16(vget_high_u16(u1))), vsc);
+
+                float* d = dg + off;
+                vst1q_f32(d +  0u, f0); vst1q_f32(d +  4u, f1);
+                vst1q_f32(d +  8u, f2); vst1q_f32(d + 12u, f3);
+
+                vmn = vminq_f32(vmn, vminq_f32(vminq_f32(f0, f1), vminq_f32(f2, f3)));
+                vmx = vmaxq_f32(vmx, vmaxq_f32(vmaxq_f32(f0, f1), vmaxq_f32(f2, f3)));
+            }
+        }
+        out_min = vminvq_f32(vmn);
+        out_max = vmaxvq_f32(vmx);
+        return;
+#endif
+    }
+
     float mn = 1e38f, mx = -1e38f;
-    if (w.is_q4) {
+    if (w.q_bits == 4u) {
         const uint8_t* wr = w.w_ptr + static_cast<size_t>(r) * w.bytes_per_row;
         const size_t s_row = static_cast<size_t>(r) * w.groups_per_row;
         for (uint32_t k = 0; k < K; ++k) {
@@ -682,6 +735,19 @@ inline void dequant_row_slice(const RawWeightRef& w, uint32_t r, uint32_t col0, 
             uint8_t b = wr[ck >> 1];
             uint32_t q = (ck & 1u) ? (b >> 4) : (b & 0xFu);
             float v = static_cast<float>(q) * sc + bi;
+            dst[k] = v;
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+    } else if (w.q_bits == 8u) {
+        const uint8_t* wr = w.w_ptr + static_cast<size_t>(r) * w.bytes_per_row;
+        const size_t s_row = static_cast<size_t>(r) * w.groups_per_row;
+        for (uint32_t k = 0; k < K; ++k) {
+            uint32_t ck = col0 + k;
+            uint32_t g = ck / w.gsize;
+            float sc = read_scalar(w.s_ptr, w.s_dtype, s_row + g);
+            float bi = read_scalar(w.b_ptr, w.b_dtype, s_row + g);
+            float v = static_cast<float>(wr[ck]) * sc + bi;
             dst[k] = v;
             if (v < mn) mn = v;
             if (v > mx) mx = v;
@@ -918,7 +984,7 @@ std::unordered_map<std::string, std::string> read_weight_map(const std::string& 
     return wmap;
 }
 
-// The [out, in] shape of a weight in the pool: MLX 4-bit (uint32 [out, in / 8]) or a float matrix.
+// The [out, in] shape of a weight in the pool: MLX 4-bit (uint32 [out, in/8]), MLX 8-bit (uint32 [out, in/4]), or float.
 bool weight_shape(const ShardPool& pool, const std::unordered_map<std::string, std::string>& wmap,
                   const std::string& prefix, uint32_t& out_O, uint32_t& out_K) {
     auto it = wmap.find(prefix + ".weight");
@@ -930,7 +996,24 @@ bool weight_shape(const ShardPool& pool, const std::unordered_map<std::string, s
     const int64_t d0 = mit->second.shape[0], d1 = mit->second.shape[1];
     if (d0 <= 0 || d1 <= 0 || d0 > (1 << 24) || d1 > (1 << 24)) return false;
     out_O = static_cast<uint32_t>(d0);
-    out_K = static_cast<uint32_t>(mit->second.dtype == DType::U32 ? d1 * 8 : d1);
+    if (mit->second.dtype == DType::U32) {
+        int64_t inferred_K = d1 * 8;
+        auto sit = wmap.find(prefix + ".scales");
+        if (sit != wmap.end()) {
+            if (const RawShard* ssh = pool.get(sit->second)) {
+                auto smit = ssh->metas.find(prefix + ".scales");
+                if (smit != ssh->metas.end() && smit->second.shape.size() == 2 &&
+                    smit->second.shape[0] == d0 && smit->second.shape[1] > 0) {
+                    const int64_t g = smit->second.shape[1];
+                    if (d1 * 4 == g * 64) inferred_K = d1 * 4;
+                    else if (d1 * 8 == g * 64) inferred_K = d1 * 8;
+                }
+            }
+        }
+        out_K = static_cast<uint32_t>(inferred_K);
+    } else {
+        out_K = static_cast<uint32_t>(d1);
+    }
     return true;
 }
 
@@ -1546,6 +1629,12 @@ uint64_t qwen4_wired_weight_bytes(const std::string& model_dir) {
                 const int64_t a = offs[0].as_int(-1), b = offs[1].as_int(-1);
                 if (a >= 0 && b > a) total += static_cast<uint64_t>(b - a);
             }
+        }
+        const fs::path qtip_p = fs::path(model_dir) / "qtip_moe.bin";
+        std::error_code qec;
+        if (fs::is_regular_file(qtip_p, qec) && !qec) {
+            const auto qsz = fs::file_size(qtip_p, qec);
+            if (!qec) total += static_cast<uint64_t>(qsz);
         }
         return total;
     } catch (const std::exception&) {

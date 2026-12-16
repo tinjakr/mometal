@@ -75,7 +75,10 @@ enum class OptionType : uint8_t {
     X(AneSplitNoFwht,          "MOMETAL_ANE_SPLIT_NO_FWHT",  Bool,   Dev, "", "Disable FWHT rotation on dynamic ANE-split") \
     X(Qwen4AneFormat,          "MOMETAL_QWEN4_ANE_FORMAT",   String, Dev, "", "Override Qwen4 ANE linear pack format (f16|i8|w8a8)") \
     X(FastLmHead,              "MOMETAL_FAST_LMHEAD",        String, Dev, "--fast-lmhead", "Two-stage zero-cal WtOnly+H lm_head (off|auto|slc_q2|slc_q4|hq_q2|hq_q4)") \
-    X(QtipMoe,                 "MOMETAL_QTIP_MOE",           String, Dev, "--qtip-moe", "Qwen4 Apple9 Zero-LUT QTIP-256st MoE engine (off|fisher_c|fisher_a|fisher_e)") \
+    X(QtipMoe,                 "MOMETAL_QTIP_MOE",           String, Dev, "--qtip-moe", "Qwen4 Apple9 Zero-LUT QTIP-256st MoE engine (off|fisher_c|fisher_a|fisher_e|fisher_2|fisher_16g|fisher_w3|fisher_hq|r20|r25|r30|r35)") \
+    X(QtipBf16Src,             "MOMETAL_QTIP_BF16_SRC",      String, Dev, "", "Optional BF16 source safetensors directory for native BF16 -> QTIP-256st encoding") \
+    X(QtipHessianPath,         "MOMETAL_QTIP_HESSIAN",       String, Dev, "", "Optional calibrated Hessian binary (MOMETAL_QTIP_H1) for shrunk Full-K LDLQ encoding") \
+    X(QtipHessianSave,         "MOMETAL_QTIP_HESSIAN_SAVE",  String, Dev, "", "Optional output path to accumulate & save calibrated MoE Hessians (MOMETAL_QTIP_H1)") \
     X(SmcParticles,            "MOMETAL_SMC_PARTICLES",      Int,    Dev, "--smc-particles", "Feynman-Kac Twisted SMC parallel particle count (0=off, 2..16)") \
     X(SmcBeta,                 "MOMETAL_SMC_BETA",           Double, Dev, "--smc-beta", "Feynman-Kac SMC tempering twist exponent beta (default: 1.5)") \
     X(Qwen4NoTree,             "MOMETAL_QWEN4_NO_TREE",      Bool,   Dev, "", "Disable Qwen4 M=8 Adaptive BTV Tree (force 1D linear spec)")

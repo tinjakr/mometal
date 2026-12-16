@@ -1060,9 +1060,10 @@ void CpuMmapQ4Weight::close() {
     out_dim_ = 0;
     in_dim_ = 0;
     groups_per_row_ = 0;
+    bits_ = 4;
 }
 
-bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& prefix) {
+bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& prefix, uint32_t expected_in_dim) {
     close();
     const std::string kw = prefix + ".weight";
     const std::string ks = prefix + ".scales";
@@ -1231,9 +1232,25 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
 
     w_ptr_ = wp;
     out_dim_ = static_cast<uint32_t>(wsh[0]);
-    in_dim_ = static_cast<uint32_t>(wsh[1]) * 8u;
+    const uint32_t w_words = static_cast<uint32_t>(wsh[1]);
     groups_per_row_ = static_cast<uint32_t>(ssh[1]);
-    if (groups_per_row_ == 0 || (in_dim_ % groups_per_row_) != 0 || ((in_dim_ / groups_per_row_) & 7u) != 0u) {
+    if (expected_in_dim > 0u) {
+        if (w_words * 8u == expected_in_dim) {
+            bits_ = 4u;
+            in_dim_ = expected_in_dim;
+        } else if (w_words * 4u == expected_in_dim) {
+            bits_ = 8u;
+            in_dim_ = expected_in_dim;
+        } else {
+            close();
+            return false;
+        }
+    } else {
+        bits_ = 4u;
+        in_dim_ = w_words * 8u;
+    }
+    const uint32_t elem_align = (bits_ == 8u) ? 3u : 7u;
+    if (groups_per_row_ == 0 || (in_dim_ % groups_per_row_) != 0 || ((in_dim_ / groups_per_row_) & elem_align) != 0u) {
         close();
         return false;
     }
@@ -1250,6 +1267,39 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
 
 void CpuMmapQ4Weight::gather_f32(const int* token_ids, int M, float* out_f32) const {
     if (!w_ptr_ || !token_ids || !out_f32 || M <= 0) return;
+    if (bits_ == 8u) {
+        const uint32_t bytes_per_row = in_dim_;
+        const uint32_t gsize = in_dim_ / groups_per_row_;
+        for (int m = 0; m < M; ++m) {
+            const uint32_t row = (token_ids[m] >= 0 && static_cast<uint32_t>(token_ids[m]) < out_dim_)
+                ? static_cast<uint32_t>(token_ids[m]) : 0u;
+            const uint8_t* wr = w_ptr_ + static_cast<size_t>(row) * bytes_per_row;
+            float* dst = out_f32 + static_cast<size_t>(m) * in_dim_;
+            for (uint32_t g = 0; g < groups_per_row_; ++g) {
+                const size_t si = static_cast<size_t>(row) * groups_per_row_ + g;
+                const float sc = read_scalar_raw(s_ptr_, s_dtype_, si);
+                const float bi = read_scalar_raw(b_ptr_, b_dtype_, si);
+                const uint8_t* wg = wr + static_cast<size_t>(g) * gsize;
+                float* dg = dst + static_cast<size_t>(g) * gsize;
+                uint32_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                const float32x4_t vsc = vdupq_n_f32(sc);
+                const float32x4_t vbi = vdupq_n_f32(bi);
+                for (; i + 16u <= gsize; i += 16u) {
+                    const uint8x16_t raw = vld1q_u8(wg + i);
+                    const uint16x8_t lo16 = vmovl_u8(vget_low_u8(raw));
+                    const uint16x8_t hi16 = vmovl_u8(vget_high_u8(raw));
+                    vst1q_f32(dg + i +  0u, vfmaq_f32(vbi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), vsc));
+                    vst1q_f32(dg + i +  4u, vfmaq_f32(vbi, vcvtq_f32_u32(vmovl_high_u16(lo16)), vsc));
+                    vst1q_f32(dg + i +  8u, vfmaq_f32(vbi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), vsc));
+                    vst1q_f32(dg + i + 12u, vfmaq_f32(vbi, vcvtq_f32_u32(vmovl_high_u16(hi16)), vsc));
+                }
+#endif
+                for (; i < gsize; ++i) dg[i] = static_cast<float>(wg[i]) * sc + bi;
+            }
+        }
+        return;
+    }
     const uint32_t words_per_row = in_dim_ >> 3;
     const uint32_t gsize = in_dim_ / groups_per_row_;
     const uint32_t words_per_g = gsize >> 3;

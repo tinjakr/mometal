@@ -49,7 +49,7 @@ mometal -V | --version | -h | --help
 | `--ane-unaligned` | Enable mid-sequence unaligned CoreML ANE prefill spans on incremental turns (Qwen4) |
 | `--vision-sock <path>` | Local Unix domain socket for zero-copy `MIVF` `IOSurface`/BGRA frame ingest (`miframe://` URLs) |
 | `--dyn-prec <mode>` | Dynamic-precision MoE decode for Qwen4: `off\|hq\|q4\|fast` (default: `off`) |
-| `--qtip-moe <mode>` | Qwen4 Apple9 Zero-LUT QTIP-256st MoE: `off\|fisher_c\|fisher_a\|fisher_e` (default: `off`) |
+| `--qtip-moe <mode>` | Qwen4 Apple9 Zero-LUT QTIP-256st MoE: `off\|fisher_c\|fisher_a\|fisher_e\|fisher_2\|fisher_16g\|fisher_w3\|fisher_hq\|r20\|r25\|r30\|r35` (default: `off`; auto-loaded when a standalone `<model_dir>/qtip_moe.bin` is present) |
 | `--smc-particles <N>` | Feynman-Kac Twisted SMC parallel worlds in `run`/`bench`: `0` (off) or `2..16` |
 | `--smc-beta <B>` / `--smc-ess <F>` | SMC tempering twist exponent (`1.5`) and ESS resampling threshold (`0.5`) |
 | `--loop [auto\|off\|spec]` | Qwen4 recurrent-depth loop adapter (`--loop` discovers `sliderforthewin/Looped-Qwen4-35B-A3B`; `--no-loop` disables) |

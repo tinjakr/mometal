@@ -70,6 +70,35 @@ struct QtipEncVitParams {
     uint pad0;
 };
 
+struct QtipEncLdlqVitParams {
+    uint E_chunk;
+    uint N;
+    uint K;
+    uint kb;
+    uint write_err;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct QtipEncGemmParams {
+    uint  M;
+    uint  N;
+    uint  K;
+    uint  ldA;
+    uint  ldB;
+    uint  ldC;
+    float alpha;
+    float beta;
+};
+
+struct QtipEncScaleParams {
+    uint R;
+    uint K;
+    uint has_qh;
+    uint pad0;
+};
+
 // ============================================================================
 // Common Math, Sign, Zero-LUT Poly7-BT, Q4 Shared-Expert & Bitshift Helpers
 // ============================================================================
@@ -590,8 +619,8 @@ kernel void qtip_dequant_verify_impl(
 
 // M=1 Fused FWHT(X) + Gate+Up+SwiGLU: Grid (I / 32, top_k, 1), TG (512, 1, 1)
 // 16 simdgroups/TG: sg 0..7 gate (1 K-block/sg on D=2048!), sg 8..15 up.
-// sg 0..7 compute in-register FWHT256(X) into s_x[8][256] (4 KiB TG SRAM) -> 0 separate FWHT dispatch!
-template <uint RATE_CODE>
+// Supports independent gate/up Fisher rates (RATE_G, RATE_U) with zero warp divergence!
+template <uint RATE_G, uint RATE_U>
 kernel void qtip_m1_gu_swiglu_impl(
     const device uint*      G_PAY  [[buffer(0)]],
     const device uchar*     G_TAIL [[buffer(1)]],
@@ -607,7 +636,8 @@ kernel void qtip_m1_gu_swiglu_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint PAY_U32 = rate_pay_u32<RATE_CODE>();
+    constexpr uint PAY_U32_G = rate_pay_u32<RATE_G>();
+    constexpr uint PAY_U32_U = rate_pay_u32<RATE_U>();
     threadgroup half  s_x[8][256];
     threadgroup float s_red[16][32];
 
@@ -621,7 +651,7 @@ kernel void qtip_m1_gu_swiglu_impl(
     const bool is_up   = (sg >= 8u);
     const uint kb0     = sg & 7u;
 
-    const ulong blk_pay = ulong(PAY_U32) * 32ul;
+    const ulong blk_pay = ulong(is_up ? PAY_U32_U : PAY_U32_G) * 32ul;
     const ulong grp_pay = ulong(n_kblks) * blk_pay;
     const ulong mat_pay = ulong(p.I >> 5u) * grp_pay;
     const ulong off_pay = ulong(e) * mat_pay + ulong(row_grp) * grp_pay + lane;
@@ -647,7 +677,11 @@ kernel void qtip_m1_gu_swiglu_impl(
         if (kb < n_kblks) {
             const device uint* bp = pay_base + ulong(kb) * blk_pay;
             const uint tail_b = uint(tail_base[ulong(kb) * 32ul]);
-            acc += qtip_dot_kblock_1<RATE_CODE>(bp, tail_b, (const threadgroup half2*)(&s_x[kb0][0]));
+            if (is_up) {
+                acc += qtip_dot_kblock_1<RATE_U>(bp, tail_b, (const threadgroup half2*)(&s_x[kb0][0]));
+            } else {
+                acc += qtip_dot_kblock_1<RATE_G>(bp, tail_b, (const threadgroup half2*)(&s_x[kb0][0]));
+            }
         }
         if (kb_base + 8u < n_kblks) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -931,10 +965,10 @@ kernel void qtip_moe_bucket_sort(
 }
 
 // ============================================================================
-// 6. M=2..16 Sparse Routed Gate+Up+SwiGLU (cnt <= 2 -> V4 SOA + Zero-LUT Poly7-BT!)
-//    Indirect Grid: (I / 32, 1, n_sparse), TG: (64, 1, 1) [sg0=gate, sg1=up]
+// 6. M=2..16 Sparse Routed Gate+Up+SwiGLU (cnt <= 2 -> 4-way Split-K V4 SOA + Poly7-BT!)
+//    Indirect Grid: (I / 32, 1, n_sparse), TG: (256, 1, 1) [sg0..3=gate, sg4..7=up]
 // ============================================================================
-template <uint RATE_CODE>
+template <uint RATE_G, uint RATE_U>
 kernel void qtip_moe_gu_sparse_impl(
     const device uint*        G_PAY        [[buffer(0)]],
     const device uchar*       G_TAIL       [[buffer(1)]],
@@ -951,8 +985,9 @@ kernel void qtip_moe_gu_sparse_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint PAY_U32 = rate_pay_u32<RATE_CODE>();
-    threadgroup float s_gate[2][32];
+    constexpr uint PAY_U32_G = rate_pay_u32<RATE_G>();
+    constexpr uint PAY_U32_U = rate_pay_u32<RATE_U>();
+    threadgroup float s_red[8][2][32];
 
     const uint row_grp = tgid.x;
     const uint row = row_grp * 32u + lane;
@@ -968,8 +1003,10 @@ kernel void qtip_moe_gu_sparse_impl(
     const uint slot1 = (cnt == 2u) ? SORTED_SLOTS[p0 + 1u] : 0u;
     const uint tok1  = (cnt == 2u) ? (slot1 / p.top_k) : 0u;
 
+    const bool is_up = (sg >= 4u);
+    const uint kp    = sg & 3u;
     const uint n_kblks = p.D >> 8u;
-    const ulong blk_pay = ulong(PAY_U32) * 32ul;
+    const ulong blk_pay = ulong(is_up ? PAY_U32_U : PAY_U32_G) * 32ul;
     const ulong grp_pay = ulong(n_kblks) * blk_pay;
     const ulong mat_pay = ulong(p.I >> 5u) * grp_pay;
     const ulong off_pay = ulong(e) * mat_pay + ulong(row_grp) * grp_pay + lane;
@@ -978,40 +1015,43 @@ kernel void qtip_moe_gu_sparse_impl(
     const ulong mat_t = ulong(p.I >> 5u) * grp_t;
     const ulong off_t = ulong(e) * mat_t + ulong(row_grp) * grp_t + lane;
 
-    const bool is_up = (sg == 1u);
     const device uint*  pay_base  = (is_up ? U_PAY  : G_PAY)  + off_pay;
     const device uchar* tail_base = (is_up ? U_TAIL : G_TAIL) + off_t;
-    const float sc = float((is_up ? U_SC : G_SC)[ulong(e) * ulong(p.I) + row]);
 
     const device half2* x0 = (const device half2*)(X_ROT + ulong(tok0) * ulong(p.D));
     float a0 = 0.0f, a1 = 0.0f;
     if (cnt == 1u) {
-        for (uint kb = 0u; kb < n_kblks; ++kb) {
+        for (uint kb = kp; kb < n_kblks; kb += 4u) {
             const device uint* bp = pay_base + ulong(kb) * blk_pay;
             const uint tail_b = uint(tail_base[ulong(kb) * 32ul]);
-            a0 += qtip_dot_kblock_1<RATE_CODE>(bp, tail_b, x0 + kb * 128u);
+            if (is_up) a0 += qtip_dot_kblock_1<RATE_U>(bp, tail_b, x0 + kb * 128u);
+            else       a0 += qtip_dot_kblock_1<RATE_G>(bp, tail_b, x0 + kb * 128u);
         }
     } else {
         const device half2* x1 = (const device half2*)(X_ROT + ulong(tok1) * ulong(p.D));
-        for (uint kb = 0u; kb < n_kblks; ++kb) {
+        for (uint kb = kp; kb < n_kblks; kb += 4u) {
             const device uint* bp = pay_base + ulong(kb) * blk_pay;
             const uint tail_b = uint(tail_base[ulong(kb) * 32ul]);
-            qtip_dot_kblock_2<RATE_CODE>(bp, tail_b, x0 + kb * 128u, x1 + kb * 128u, a0, a1);
+            if (is_up) qtip_dot_kblock_2<RATE_U>(bp, tail_b, x0 + kb * 128u, x1 + kb * 128u, a0, a1);
+            else       qtip_dot_kblock_2<RATE_G>(bp, tail_b, x0 + kb * 128u, x1 + kb * 128u, a0, a1);
         }
     }
 
-    a0 *= sc;
-    a1 *= sc;
-    if (!is_up) {
-        s_gate[0][lane] = a0;
-        if (cnt == 2u) s_gate[1][lane] = a1;
-    }
+    s_red[sg][0][lane] = a0;
+    if (cnt == 2u) s_red[sg][1][lane] = a1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (is_up) {
-        MID[ulong(slot0) * ulong(p.I) + row] = half(clamp(qtip_silu(s_gate[0][lane]) * a0, -65504.0f, 65504.0f));
+    if (sg == 0u) {
+        const ulong sc_idx = ulong(e) * ulong(p.I) + row;
+        const float sc_g = float(G_SC[sc_idx]);
+        const float sc_u = float(U_SC[sc_idx]);
+        const float g0 = ((s_red[0][0][lane] + s_red[1][0][lane]) + (s_red[2][0][lane] + s_red[3][0][lane])) * sc_g;
+        const float u0 = ((s_red[4][0][lane] + s_red[5][0][lane]) + (s_red[6][0][lane] + s_red[7][0][lane])) * sc_u;
+        MID[ulong(slot0) * ulong(p.I) + row] = half(clamp(qtip_silu(g0) * u0, -65504.0f, 65504.0f));
         if (cnt == 2u) {
-            MID[ulong(slot1) * ulong(p.I) + row] = half(clamp(qtip_silu(s_gate[1][lane]) * a1, -65504.0f, 65504.0f));
+            const float g1 = ((s_red[0][1][lane] + s_red[1][1][lane]) + (s_red[2][1][lane] + s_red[3][1][lane])) * sc_g;
+            const float u1 = ((s_red[4][1][lane] + s_red[5][1][lane]) + (s_red[6][1][lane] + s_red[7][1][lane])) * sc_u;
+            MID[ulong(slot1) * ulong(p.I) + row] = half(clamp(qtip_silu(g1) * u1, -65504.0f, 65504.0f));
         }
     }
 }
@@ -1021,7 +1061,7 @@ kernel void qtip_moe_gu_sparse_impl(
 //    Indirect Grid: (I / 32, 1, n_dense), TG: (64, 1, 1) [sg0=gate, sg1=up]
 //    BK=64 exact LCM chunk, SB_STRIDE=66 (0 bank conflicts), ~11.1 KiB TG SRAM!
 // ============================================================================
-template <uint RATE_CODE>
+template <uint RATE_G, uint RATE_U>
 kernel void qtip_moe_gu_dense_mma8_impl(
     const device uint*        G_PAY        [[buffer(0)]],
     const device uchar*       G_TAIL       [[buffer(1)]],
@@ -1038,7 +1078,8 @@ kernel void qtip_moe_gu_dense_mma8_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint PAY_U32 = rate_pay_u32<RATE_CODE>();
+    constexpr uint PAY_U32_G = rate_pay_u32<RATE_G>();
+    constexpr uint PAY_U32_U = rate_pay_u32<RATE_U>();
     constexpr uint BK = 64u;
     constexpr uint SB_STRIDE = 66u;
     threadgroup half  sA[8][BK];
@@ -1064,8 +1105,9 @@ kernel void qtip_moe_gu_dense_mma8_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const bool is_up = (sg == 1u);
     const uint n_kblks = p.D >> 8u;
-    const ulong blk_pay = ulong(PAY_U32) * 32ul;
+    const ulong blk_pay = ulong(is_up ? PAY_U32_U : PAY_U32_G) * 32ul;
     const ulong grp_pay = ulong(n_kblks) * blk_pay;
     const ulong mat_pay = ulong(p.I >> 5u) * grp_pay;
     const ulong off_pay = ulong(e) * mat_pay + ulong(row_grp) * grp_pay + lane;
@@ -1074,7 +1116,6 @@ kernel void qtip_moe_gu_dense_mma8_impl(
     const ulong mat_t = ulong(p.I >> 5u) * grp_t;
     const ulong off_t = ulong(e) * mat_t + ulong(row_grp) * grp_t + lane;
 
-    const bool is_up = (sg == 1u);
     const device uint*  pay_base  = (is_up ? U_PAY  : G_PAY)  + off_pay;
     const device uchar* tail_base = (is_up ? U_TAIL : G_TAIL) + off_t;
 
@@ -1096,7 +1137,8 @@ kernel void qtip_moe_gu_dense_mma8_impl(
         for (uint ch = 0u; ch < 4u; ++ch) {
             const uint k0 = kb * 256u + ch * BK;
             *(threadgroup uint4*)(&sA[ar][ac]) = aok ? *(const device uint4*)(ap + k0) : uint4(0u);
-            qtip_decode_bk64_to_tg<RATE_CODE>(bp, tail_b, ch, (threadgroup half2*)(&sB[sg][lane][0]));
+            if (is_up) qtip_decode_bk64_to_tg<RATE_U>(bp, tail_b, ch, (threadgroup half2*)(&sB[sg][lane][0]));
+            else       qtip_decode_bk64_to_tg<RATE_G>(bp, tail_b, ch, (threadgroup half2*)(&sB[sg][lane][0]));
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma clang loop unroll(full)
@@ -1137,7 +1179,7 @@ kernel void qtip_moe_gu_dense_mma8_impl(
 //     Branchless 2x8 accumulator design (zero register spill, 12.6 KiB TG SRAM).
 //     Indirect Grid: (I / 32, 1, n_dense16), TG: (64, 1, 1)
 // ============================================================================
-template <uint RATE_CODE>
+template <uint RATE_G, uint RATE_U>
 kernel void qtip_moe_gu_dense16_mma8_impl(
     const device uint*        G_PAY         [[buffer(0)]],
     const device uchar*       G_TAIL        [[buffer(1)]],
@@ -1154,7 +1196,8 @@ kernel void qtip_moe_gu_dense16_mma8_impl(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint PAY_U32 = rate_pay_u32<RATE_CODE>();
+    constexpr uint PAY_U32_G = rate_pay_u32<RATE_G>();
+    constexpr uint PAY_U32_U = rate_pay_u32<RATE_U>();
     constexpr uint BK = 64u;
     constexpr uint SB_STRIDE = 66u;
     threadgroup half  sA[16][BK];
@@ -1180,8 +1223,9 @@ kernel void qtip_moe_gu_dense16_mma8_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const bool is_up = (sg == 1u);
     const uint n_kblks = p.D >> 8u;
-    const ulong blk_pay = ulong(PAY_U32) * 32ul;
+    const ulong blk_pay = ulong(is_up ? PAY_U32_U : PAY_U32_G) * 32ul;
     const ulong grp_pay = ulong(n_kblks) * blk_pay;
     const ulong mat_pay = ulong(p.I >> 5u) * grp_pay;
     const ulong off_pay = ulong(e) * mat_pay + ulong(row_grp) * grp_pay + lane;
@@ -1190,7 +1234,6 @@ kernel void qtip_moe_gu_dense16_mma8_impl(
     const ulong mat_t = ulong(p.I >> 5u) * grp_t;
     const ulong off_t = ulong(e) * mat_t + ulong(row_grp) * grp_t + lane;
 
-    const bool is_up = (sg == 1u);
     const device uint*  pay_base  = (is_up ? U_PAY  : G_PAY)  + off_pay;
     const device uchar* tail_base = (is_up ? U_TAIL : G_TAIL) + off_t;
 
@@ -1215,7 +1258,8 @@ kernel void qtip_moe_gu_dense16_mma8_impl(
             const uint k0 = kb * 256u + ch * BK;
             *(threadgroup uint4*)(&sA[ar0][ac])      = *(const device uint4*)(ap0 + k0);
             *(threadgroup uint4*)(&sA[ar0 + 8u][ac]) = aok1 ? *(const device uint4*)(ap1 + k0) : uint4(0u);
-            qtip_decode_bk64_to_tg<RATE_CODE>(bp, tail_b, ch, (threadgroup half2*)(&sB[sg][lane][0]));
+            if (is_up) qtip_decode_bk64_to_tg<RATE_U>(bp, tail_b, ch, (threadgroup half2*)(&sB[sg][lane][0]));
+            else       qtip_decode_bk64_to_tg<RATE_G>(bp, tail_b, ch, (threadgroup half2*)(&sB[sg][lane][0]));
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma clang loop unroll(full)
@@ -1267,8 +1311,8 @@ kernel void qtip_moe_gu_dense16_mma8_impl(
 }
 
 // ============================================================================
-// 8. M=2..16 Sparse Routed Down (cnt <= 2 -> V4 SOA + Zero-LUT Poly7-BT, 128 rows/TG!)
-//    Indirect Grid: ((D + 127) / 128, 1, n_sparse), TG: (128, 1, 1)
+// 8. M=2..16 Sparse Routed Down (cnt <= 2 -> 2-way Split-K V4 SOA + Poly7-BT, 128 rows/TG!)
+//    Indirect Grid: ((D + 127) / 128, 1, n_sparse), TG: (256, 1, 1) [4 row_grps x 2 K-halves]
 // ============================================================================
 template <uint RATE_CODE>
 kernel void qtip_moe_dn_sparse_impl(
@@ -1285,9 +1329,13 @@ kernel void qtip_moe_dn_sparse_impl(
     uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
     constexpr uint PAY_U32 = rate_pay_u32<RATE_CODE>();
-    const uint row_grp = tgid.x * 4u + sg;
+    threadgroup float s_red[4][2][32];
+
+    const uint rg_loc = sg & 3u;
+    const uint kp     = sg >> 2u;
+    const uint row_grp = tgid.x * 4u + rg_loc;
     const uint row = row_grp * 32u + lane;
-    if (row >= p.D) return;
+    const bool row_ok = (row < p.D);
 
     const QtipMoeItem it = ITEMS_SPARSE[tgid.z];
     const uint e   = it.expert_id;
@@ -1301,32 +1349,43 @@ kernel void qtip_moe_dn_sparse_impl(
     const ulong blk_pay = ulong(PAY_U32) * 32ul;
     const ulong grp_pay = ulong(n_kblks) * blk_pay;
     const ulong mat_pay = ulong(p.D >> 5u) * grp_pay;
-    const device uint* pay_base = D_PAY + ulong(e) * mat_pay + ulong(row_grp) * grp_pay + lane;
+    const ulong safe_rg = min(row_grp, (p.D >> 5u) - 1u);
+    const device uint* pay_base = D_PAY + ulong(e) * mat_pay + safe_rg * grp_pay + lane;
 
     const ulong grp_t = ulong(n_kblks) * 32ul;
     const ulong mat_t = ulong(p.D >> 5u) * grp_t;
-    const device uchar* tail_base = D_TAIL + ulong(e) * mat_t + ulong(row_grp) * grp_t + lane;
-    const float sc = float(D_SC[ulong(e) * ulong(p.D) + row]);
+    const device uchar* tail_base = D_TAIL + ulong(e) * mat_t + safe_rg * grp_t + lane;
 
     const device half2* x0 = (const device half2*)(MID_ROT + ulong(slot0) * ulong(p.I));
-    if (cnt == 1u) {
-        float a0 = 0.0f;
-        for (uint kb = 0u; kb < n_kblks; ++kb) {
-            const device uint* bp = pay_base + ulong(kb) * blk_pay;
-            const uint tail_b = uint(tail_base[ulong(kb) * 32ul]);
-            a0 += qtip_dot_kblock_1<RATE_CODE>(bp, tail_b, x0 + kb * 128u);
+    float a0 = 0.0f, a1 = 0.0f;
+    if (row_ok) {
+        if (cnt == 1u) {
+            for (uint kb = kp; kb < n_kblks; kb += 2u) {
+                const device uint* bp = pay_base + ulong(kb) * blk_pay;
+                const uint tail_b = uint(tail_base[ulong(kb) * 32ul]);
+                a0 += qtip_dot_kblock_1<RATE_CODE>(bp, tail_b, x0 + kb * 128u);
+            }
+        } else {
+            const device half2* x1 = (const device half2*)(MID_ROT + ulong(slot1) * ulong(p.I));
+            for (uint kb = kp; kb < n_kblks; kb += 2u) {
+                const device uint* bp = pay_base + ulong(kb) * blk_pay;
+                const uint tail_b = uint(tail_base[ulong(kb) * 32ul]);
+                qtip_dot_kblock_2<RATE_CODE>(bp, tail_b, x0 + kb * 128u, x1 + kb * 128u, a0, a1);
+            }
         }
-        SLOTS_OUT[ulong(slot0) * ulong(p.D) + row] = a0 * sc;
-    } else {
-        const device half2* x1 = (const device half2*)(MID_ROT + ulong(slot1) * ulong(p.I));
-        float a0 = 0.0f, a1 = 0.0f;
-        for (uint kb = 0u; kb < n_kblks; ++kb) {
-            const device uint* bp = pay_base + ulong(kb) * blk_pay;
-            const uint tail_b = uint(tail_base[ulong(kb) * 32ul]);
-            qtip_dot_kblock_2<RATE_CODE>(bp, tail_b, x0 + kb * 128u, x1 + kb * 128u, a0, a1);
+    }
+    if (kp == 1u) {
+        s_red[rg_loc][0][lane] = a0;
+        if (cnt == 2u) s_red[rg_loc][1][lane] = a1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (kp == 0u && row_ok) {
+        const float sc = float(D_SC[ulong(e) * ulong(p.D) + row]);
+        SLOTS_OUT[ulong(slot0) * ulong(p.D) + row] = (a0 + s_red[rg_loc][0][lane]) * sc;
+        if (cnt == 2u) {
+            SLOTS_OUT[ulong(slot1) * ulong(p.D) + row] = (a1 + s_red[rg_loc][1][lane]) * sc;
         }
-        SLOTS_OUT[ulong(slot0) * ulong(p.D) + row] = a0 * sc;
-        SLOTS_OUT[ulong(slot1) * ulong(p.D) + row] = a1 * sc;
     }
 }
 
@@ -1590,12 +1649,73 @@ kernel void qtip_moe_reduce_inject(
     const device float*     INJ       [[buffer(9)]],
     constant QtipMoeParams& p         [[buffer(10)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint  lane [[thread_index_in_simdgroup]]
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup half s_mid[64];
-
     const uint row = tgid.x * 32u + lane;
-    const uint m   = tgid.y;
+    if (p.M <= 8u) {
+        // Fast M <= 8 single-pass path (Grid = (D/32, 1, 1), TG = (256, 1, 1)):
+        // 8 simdgroups split G = I/64 and read SH_W/SH_S/SH_B ONCE across all M tokens!
+        threadgroup half  s_mid8[8][64];
+        threadgroup float s_sh[8][8][32];
+        if (row >= p.D) return;
+
+        const uint KW = p.I >> 3u;
+        const uint G  = p.I >> 6u;
+        const ulong mk = ulong(p.M) * ulong(p.top_k);
+        const device uchar* wp = SH_W + ulong(row) * ulong(KW) * 4ul;
+        const device uchar* sp = SH_S + ulong(row) * ulong(G)  * 2ul;
+        const device uchar* bp = SH_B + ulong(row) * ulong(G)  * 2ul;
+
+        float sh_acc[8];
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < 8u; ++m) sh_acc[m] = 0.0f;
+
+        for (uint g = sg; g < G; g += 8u) {
+            const uint4 q0 = qtip_ld_u16bu(wp + (g * 8u + 0u) * 4u);
+            const uint4 q1 = qtip_ld_u16bu(wp + (g * 8u + 4u) * 4u);
+            const float sc = qtip_ld_bf16u(sp + g * 2u);
+            const float bi = qtip_ld_bf16u(bp + g * 2u);
+            for (uint m = 0u; m < p.M; ++m) {
+                const device half* sh_mid = MID_ORIG + (mk + m) * ulong(p.I);
+                const half2 h2 = *(const device half2*)(sh_mid + g * 64u + lane * 2u);
+                ((threadgroup half2*)s_mid8[sg])[lane] = h2;
+                const float xs = simd_sum(float(h2.x) + float(h2.y));
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                const float d0 = qtip_q4_dot32_tg(q0, (const threadgroup half4*)s_mid8[sg]);
+                const float d1 = qtip_q4_dot32_tg(q1, (const threadgroup half4*)(s_mid8[sg] + 32u));
+                sh_acc[m] = fma(sc, d0 + d1, fma(bi, xs, sh_acc[m]));
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint m = 0u; m < p.M; ++m) s_sh[sg][m][lane] = sh_acc[m];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < p.M) {
+            const uint m = sg;
+            float y_acc = 0.0f;
+            const ulong slot_base = ulong(m) * ulong(p.top_k);
+            for (uint j = 0u; j < p.top_k; ++j) {
+                const ulong sl = slot_base + j;
+                y_acc = fma(EWTS[sl], SLOTS_OUT[sl * ulong(p.D) + row], y_acc);
+            }
+            const float sg_w = SGT[m];
+            if (sg_w != 0.0f) {
+                const float sh_tot = ((s_sh[0][m][lane] + s_sh[1][m][lane]) + (s_sh[2][m][lane] + s_sh[3][m][lane]))
+                                   + ((s_sh[4][m][lane] + s_sh[5][m][lane]) + (s_sh[6][m][lane] + s_sh[7][m][lane]));
+                y_acc = fma(sg_w, sh_tot, y_acc);
+            }
+            Y_OUT[ulong(m) * ulong(p.D) + row] = y_acc;
+            for (uint hc = 0u; hc < p.HC; ++hc) {
+                const ulong hi = (ulong(m) * ulong(p.HC) + hc) * ulong(p.D) + row;
+                H_BUF[hi] = fma(y_acc, INJ[ulong(m) * ulong(p.HC) + hc], H_BUF[hi]);
+            }
+        }
+        return;
+    }
+
+    threadgroup half s_mid[64];
+    const uint m = tgid.y;
     if (m >= p.M || row >= p.D) return;
 
     float y_acc = 0.0f;
@@ -1955,17 +2075,335 @@ kernel void qtip_enc_viterbi_blk256_impl(
 }
 
 // ============================================================================
-// Explicit Template Instantiations (Rates R=2.0, R=2.5, R=3.0, R=3.5)
+// 11. GPU Block-256 Hessian LDLQ Encoder & H-Optimal Row Scale Kernels
 // ============================================================================
-#define QTIP_INST_RATE(TAG, RC) \
-    template [[host_name("qtip_dequant_" TAG)]] kernel void qtip_dequant_verify_impl<RC##u>( \
-        const device uint*, const device uchar*, const device half*, \
-        device float*, constant QtipDequantParams&, uint2, uint); \
-    template [[host_name("qtip_m1_gu_" TAG)]] kernel void qtip_m1_gu_swiglu_impl<RC##u>( \
+template <uint RATE_CODE>
+kernel void qtip_enc_viterbi_ldlq_blk256_impl(
+    const device float*          U_F32     [[buffer(0)]],
+    const device float*          W_ROT     [[buffer(1)]],
+    const device ushort*         SCALES    [[buffer(2)]],
+    const device half4*          CB_E0     [[buffer(3)]],
+    const device half4*          CB_E1     [[buffer(4)]],
+    const device half4*          CB_EN2    [[buffer(5)]],
+    device uint*                 OUT_PAY   [[buffer(6)]],
+    device uchar*                OUT_TAIL  [[buffer(7)]],
+    device float*                Q_UNIT    [[buffer(8)]],
+    device float*                ERR_BLK   [[buffer(9)]],
+    constant QtipEncLdlqVitParams& p       [[buffer(10)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sn   [[thread_index_in_threadgroup]]
+) {
+    constexpr uint B = (RATE_CODE == 0u) ? 4u : ((RATE_CODE == 1u) ? 5u : ((RATE_CODE == 2u) ? 6u : 7u));
+    constexpr uint P = 1u << B;
+    constexpr uint P4 = P >> 2u;
+    constexpr uint KEEP_MASK = (1u << (8u - B)) - 1u;
+    constexpr uint LO_MASK = P - 1u;
+    constexpr uint PAY_U32 = rate_pay_u32<RATE_CODE>();
+
+    const uint total_rows = p.E_chunk * p.N;
+    if (tgid >= total_rows) return;
+
+    threadgroup half  dp_a[256];
+    threadgroup half  dp_b[256];
+    threadgroup half  blk_x[256];
+    threadgroup half  sg_min[8];
+    threadgroup uint  bp_mem[256u * PAY_U32];
+    threadgroup float s_qu[256];
+
+    const float sc = float(as_type<half>(SCALES[tgid]));
+    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 1.0f;
+    const ulong elem_off = ulong(tgid) * ulong(p.K) + ulong(p.kb) * 256ul + ulong(sn);
+    const float u_val = U_F32[elem_off];
+    blk_x[sn] = half(clamp(u_val * inv_sc, -32.0f, 32.0f));
+    dp_a[sn]  = half(0.0h);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sp_base4 = ((sn & KEEP_MASK) << B) >> 2u;
+    const uint ed_base4 = (sn << B) >> 2u;
+    const uint bp_base  = sn * PAY_U32;
+    const uint sgi      = sn >> 5u;
+    const uint sgl      = sn & 31u;
+
+    uint bp_acc = 0u;
+    uint bp_bit = 0u;
+    uint bp_wi  = 0u;
+    bool cur_is_b = false;
+
+    for (uint t = 0u; t < 128u; ++t) {
+        const threadgroup half4* dp_cur4 = cur_is_b ? (const threadgroup half4*)dp_b : (const threadgroup half4*)dp_a;
+        threadgroup half* dp_nxt = cur_is_b ? dp_a : dp_b;
+
+        const half4 vnw0 = half4(-blk_x[2u * t]);
+        const half4 vnw1 = half4(-blk_x[2u * t + 1u]);
+
+        half4   vm = half4(60000.0h);
+        ushort4 vi = ushort4(0u);
+        ushort4 vl = ushort4(0u, 1u, 2u, 3u);
+
+        for (uint lo4 = 0u; lo4 < P4; ++lo4) {
+            const half4 e0  = CB_E0[ed_base4 + lo4];
+            const half4 e1  = CB_E1[ed_base4 + lo4];
+            const half4 en2 = CB_EN2[ed_base4 + lo4];
+            const half4 dp4 = dp_cur4[sp_base4 + lo4];
+            half4 c = fma(vnw0, e0, en2);
+            c = fma(vnw1, e1, c) + dp4;
+            const bool4 lt = (c < vm);
+            vm = select(vm, c, lt);
+            vi = select(vi, vl, lt);
+            vl += ushort4(4u);
+        }
+
+        half best_c  = vm.x;
+        uint best_lo = uint(vi.x);
+        if (vm.y < best_c || (vm.y == best_c && uint(vi.y) < best_lo)) { best_c = vm.y; best_lo = uint(vi.y); }
+        if (vm.z < best_c || (vm.z == best_c && uint(vi.z) < best_lo)) { best_c = vm.z; best_lo = uint(vi.z); }
+        if (vm.w < best_c || (vm.w == best_c && uint(vi.w) < best_lo)) { best_c = vm.w; best_lo = uint(vi.w); }
+
+        bp_acc |= (best_lo << bp_bit);
+        bp_bit += B;
+        if (bp_bit >= 32u) {
+            bp_mem[bp_base + bp_wi] = bp_acc;
+            ++bp_wi;
+            bp_bit -= 32u;
+            bp_acc = (bp_bit > 0u) ? (best_lo >> (B - bp_bit)) : 0u;
+        }
+
+        if ((t & 3u) == 3u) {
+            const half sm = simd_min(best_c);
+            if (sgl == 0u) sg_min[sgi] = sm;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const half m0 = min(min(sg_min[0], sg_min[1]), min(sg_min[2], sg_min[3]));
+            const half m1 = min(min(sg_min[4], sg_min[5]), min(sg_min[6], sg_min[7]));
+            dp_nxt[sn] = best_c - min(m0, m1);
+        } else {
+            dp_nxt[sn] = best_c;
+        }
+        cur_is_b = !cur_is_b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sn == 0u) {
+        uint best_sn = 0u;
+        half best_val = dp_a[0];
+        for (uint s = 1u; s < 256u; ++s) {
+            const half v = dp_a[s];
+            if (v < best_val) { best_val = v; best_sn = s; }
+        }
+
+        uint out_w[PAY_U32];
+        #pragma clang loop unroll(full)
+        for (uint w = 0u; w < PAY_U32; ++w) out_w[w] = 0u;
+
+        const device half* cb_e0_s = (const device half*)CB_E0;
+        const device half* cb_e1_s = (const device half*)CB_E1;
+
+        uint cur_sn = best_sn;
+        for (int t = 127; t >= 0; --t) {
+            const uint bit = uint(t) * B;
+            const uint w   = bit >> 5u;
+            const uint sh  = bit & 31u;
+            const uint bpb = cur_sn * PAY_U32;
+            uint lo = 0u;
+            if (sh + B <= 32u) {
+                lo = (bp_mem[bpb + w] >> sh) & LO_MASK;
+            } else {
+                lo = ((bp_mem[bpb + w] >> sh) | (bp_mem[bpb + w + 1u] << (32u - sh))) & LO_MASK;
+            }
+            out_w[w] |= (lo << sh);
+            if (sh + B > 32u) {
+                out_w[w + 1u] |= (lo >> (32u - sh));
+            }
+            const uint edge = (cur_sn << B) | lo;
+            s_qu[2u * uint(t)]      = float(cb_e0_s[edge]);
+            s_qu[2u * uint(t) + 1u] = float(cb_e1_s[edge]);
+            cur_sn = ((cur_sn & KEEP_MASK) << B) | lo;
+        }
+
+        const uint n_kblks = p.K >> 8u;
+        const uint e       = tgid / p.N;
+        const uint n       = tgid - e * p.N;
+        const uint rg      = n >> 5u;
+        const uint ln      = n & 31u;
+        const ulong blk_slot = (ulong(e) * ulong(p.N >> 5u) + ulong(rg)) * ulong(n_kblks) + ulong(p.kb);
+
+        OUT_TAIL[blk_slot * 32ul + ulong(ln)] = uchar(best_sn & 0xFFu);
+        const ulong pay_base = blk_slot * ulong(PAY_U32) * 32ul + ulong(ln);
+        for (uint w = 0u; w < PAY_U32; ++w) {
+            OUT_PAY[pay_base + ulong(w) * 32ul] = out_w[w];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float qv = s_qu[sn];
+    Q_UNIT[elem_off] = qv;
+    if (p.write_err != 0u) {
+        ERR_BLK[ulong(tgid) * 256ul + ulong(sn)] = fma(qv, sc, -W_ROT[elem_off]);
+    }
+}
+
+// Tiled FP32 MMA GEMM for Block-LDLQ feedback (`U[:, :N] -= E_blk @ L_row`) and H-optimal scale (`QH = Q_UNIT @ H_reg`).
+// Grid: (N / 32, M / 32, 1), TG: (128, 1, 1) [4 simdgroups in 2x2 over 32x32 tile, BK=16]
+kernel void qtip_enc_gemm_f32(
+    const device float*        A [[buffer(0)]],
+    const device float*        B [[buffer(1)]],
+    device float*              C [[buffer(2)]],
+    constant QtipEncGemmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 16u;
+    constexpr uint SA_STRIDE = 18u;
+    constexpr uint SB_STRIDE = 34u;
+    constexpr uint SC_STRIDE = 34u;
+    threadgroup float sA[BM][SA_STRIDE];
+    threadgroup float sB[BK][SB_STRIDE];
+    threadgroup float sC[BM][SC_STRIDE];
+
+    const uint c0 = tgid.x * BN;
+    const uint r0 = tgid.y * BM;
+    if (r0 >= p.M || c0 >= p.N) return;
+
+    const uint sg_r = (sg >> 1u) * 16u;
+    const uint sg_c = (sg & 1u) * 16u;
+
+    simdgroup_float8x8 acc[2][2];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 2u; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 2u; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    const uint ar = tid >> 2u;       // 0..31
+    const uint ac = (tid & 3u) * 4u; // 0,4,8,12
+    const uint br = tid >> 3u;       // 0..15
+    const uint bc = (tid & 7u) * 4u; // 0,4,...,28
+
+    for (uint k0 = 0u; k0 < p.K; k0 += BK) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint gr = r0 + ar;
+            const uint gk = k0 + ac + j;
+            sA[ar][ac + j] = (gr < p.M && gk < p.K) ? A[ulong(gr) * ulong(p.ldA) + ulong(gk)] : 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint gk = k0 + br;
+            const uint gc = c0 + bc + j;
+            sB[br][bc + j] = (gk < p.K && gc < p.N) ? B[ulong(gk) * ulong(p.ldB) + ulong(gc)] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < BK; kk += 8u) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, &sA[sg_r + 0u][kk], SA_STRIDE);
+            simdgroup_load(a1, &sA[sg_r + 8u][kk], SA_STRIDE);
+            simdgroup_load(b0, &sB[kk][sg_c + 0u], SB_STRIDE);
+            simdgroup_load(b1, &sB[kk][sg_c + 8u], SB_STRIDE);
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 2u; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 2u; ++j) {
+            simdgroup_store(acc[i][j], &sC[sg_r + i * 8u][sg_c + j * 8u], SC_STRIDE);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 128 threads cooperatively store 32x32 = 1024 floats (8 floats/thread).
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+        const uint lr = idx >> 5u;
+        const uint lc = idx & 31u;
+        const uint gr = r0 + lr;
+        const uint gc = c0 + lc;
+        if (gr < p.M && gc < p.N) {
+            const ulong coff = ulong(gr) * ulong(p.ldC) + ulong(gc);
+            const float val = p.alpha * sC[lr][lc];
+            C[coff] = (p.beta != 0.0f) ? fma(p.beta, C[coff], val) : val;
+        }
+    }
+}
+
+// Per-row H-optimal (or Euclidean-optimal when has_qh==0) scale re-solve:
+//   s* = dot(QH[r], W_ROT[r]) / dot(QH[r], Q_UNIT[r]), clamped to [0.5, 1.5] * old_sc.
+// Grid: (R, 1, 1), TG: (32, 1, 1)
+kernel void qtip_enc_opt_scale_f32(
+    const device float*         Q_UNIT [[buffer(0)]],
+    const device float*         QH     [[buffer(1)]],
+    const device float*         W_ROT  [[buffer(2)]],
+    device ushort*              SCALES [[buffer(3)]],
+    constant QtipEncScaleParams& p     [[buffer(4)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (row >= p.R) return;
+    const ulong base = ulong(row) * ulong(p.K);
+    float num = 0.0f;
+    float den = 0.0f;
+    for (uint k = lane; k < p.K; k += 32u) {
+        const float q  = Q_UNIT[base + k];
+        const float qh = (p.has_qh != 0u) ? QH[base + k] : q;
+        const float w  = W_ROT[base + k];
+        num = fma(qh, w, num);
+        den = fma(qh, q, den);
+    }
+    num = simd_sum(num);
+    den = simd_sum(den);
+    if (lane == 0u) {
+        const float old_sc = float(as_type<half>(SCALES[row]));
+        float best_sc = old_sc;
+        if (den > 1e-18f && num > 0.0f) {
+            const float s_opt = num / den;
+            best_sc = clamp(s_opt, 0.5f * old_sc, 1.5f * old_sc);
+        }
+        half sc_h = half(best_sc);
+        if (float(sc_h) <= 0.0f) sc_h = half(1e-4f);
+        SCALES[row] = as_type<ushort>(sc_h);
+    }
+}
+
+// ============================================================================
+// Explicit Template Instantiations (Rates R=2.0, R=2.5, R=3.0, R=3.5 + Fisher Pairs)
+// ============================================================================
+#define QTIP_INST_GU_PAIR(TAG, RCG, RCU) \
+    template [[host_name("qtip_m1_gu_" TAG)]] kernel void qtip_m1_gu_swiglu_impl<RCG##u, RCU##u>( \
         const device uint*, const device uchar*, const device half*, \
         const device uint*, const device uchar*, const device half*, \
         const device half*, const device uint*, device half*, \
         constant QtipMoeParams&, uint2, uint, uint); \
+    template [[host_name("qtip_moe_gu_sparse_" TAG)]] kernel void qtip_moe_gu_sparse_impl<RCG##u, RCU##u>( \
+        const device uint*, const device uchar*, const device half*, \
+        const device uint*, const device uchar*, const device half*, \
+        const device half*, const device QtipMoeItem*, const device uint*, device half*, \
+        constant QtipMoeParams&, uint3, uint, uint); \
+    template [[host_name("qtip_moe_gu_dense_" TAG)]] kernel void qtip_moe_gu_dense_mma8_impl<RCG##u, RCU##u>( \
+        const device uint*, const device uchar*, const device half*, \
+        const device uint*, const device uchar*, const device half*, \
+        const device half*, const device QtipMoeItem*, const device uint*, device half*, \
+        constant QtipMoeParams&, uint3, uint, uint); \
+    template [[host_name("qtip_moe_gu_dense16_" TAG)]] kernel void qtip_moe_gu_dense16_mma8_impl<RCG##u, RCU##u>( \
+        const device uint*, const device uchar*, const device half*, \
+        const device uint*, const device uchar*, const device half*, \
+        const device half*, const device QtipMoeItem*, const device uint*, device half*, \
+        constant QtipMoeParams&, uint3, uint, uint)
+
+#define QTIP_INST_RATE(TAG, RC) \
+    QTIP_INST_GU_PAIR(TAG, RC, RC); \
+    template [[host_name("qtip_dequant_" TAG)]] kernel void qtip_dequant_verify_impl<RC##u>( \
+        const device uint*, const device uchar*, const device half*, \
+        device float*, constant QtipDequantParams&, uint2, uint); \
     template [[host_name("qtip_m1_dn_" TAG)]] kernel void qtip_m1_dn_reduce_impl<RC##u>( \
         const device uint*, const device uchar*, const device half*, \
         const device half*, const device uint*, const device float*, device float*, \
@@ -1977,21 +2415,6 @@ kernel void qtip_enc_viterbi_blk256_impl(
         const device uchar*, const device uchar*, const device uchar*, \
         const device float*, device float*, const device float*, \
         uint, uint, uint); \
-    template [[host_name("qtip_moe_gu_sparse_" TAG)]] kernel void qtip_moe_gu_sparse_impl<RC##u>( \
-        const device uint*, const device uchar*, const device half*, \
-        const device uint*, const device uchar*, const device half*, \
-        const device half*, const device QtipMoeItem*, const device uint*, device half*, \
-        constant QtipMoeParams&, uint3, uint, uint); \
-    template [[host_name("qtip_moe_gu_dense_" TAG)]] kernel void qtip_moe_gu_dense_mma8_impl<RC##u>( \
-        const device uint*, const device uchar*, const device half*, \
-        const device uint*, const device uchar*, const device half*, \
-        const device half*, const device QtipMoeItem*, const device uint*, device half*, \
-        constant QtipMoeParams&, uint3, uint, uint); \
-    template [[host_name("qtip_moe_gu_dense16_" TAG)]] kernel void qtip_moe_gu_dense16_mma8_impl<RC##u>( \
-        const device uint*, const device uchar*, const device half*, \
-        const device uint*, const device uchar*, const device half*, \
-        const device half*, const device QtipMoeItem*, const device uint*, device half*, \
-        constant QtipMoeParams&, uint3, uint, uint); \
     template [[host_name("qtip_moe_dn_sparse_" TAG)]] kernel void qtip_moe_dn_sparse_impl<RC##u>( \
         const device uint*, const device uchar*, const device half*, \
         const device half*, const device QtipMoeItem*, const device uint*, device float*, \
@@ -2006,10 +2429,23 @@ kernel void qtip_enc_viterbi_blk256_impl(
         constant QtipMoeParams&, uint3, uint, uint); \
     template [[host_name("qtip_enc_viterbi_" TAG)]] kernel void qtip_enc_viterbi_blk256_impl<RC##u>( \
         const device half*, const device half4*, const device half4*, const device half4*, \
-        device uint*, device uchar*, constant QtipEncVitParams&, uint, uint)
+        device uint*, device uchar*, constant QtipEncVitParams&, uint, uint); \
+    template [[host_name("qtip_enc_viterbi_ldlq_" TAG)]] kernel void qtip_enc_viterbi_ldlq_blk256_impl<RC##u>( \
+        const device float*, const device float*, const device ushort*, \
+        const device half4*, const device half4*, const device half4*, \
+        device uint*, device uchar*, device float*, device float*, \
+        constant QtipEncLdlqVitParams&, uint, uint)
 
 QTIP_INST_RATE("r20", 0);
 QTIP_INST_RATE("r25", 1);
 QTIP_INST_RATE("r30", 2);
 QTIP_INST_RATE("r35", 3);
+
+// Wave-3 Asymmetric Fisher-Rao Gate<Up pairs (zero extra dispatch, zero warp divergence)
+QTIP_INST_GU_PAIR("r20_r25", 0, 1);
+QTIP_INST_GU_PAIR("r25_r30", 1, 2);
+QTIP_INST_GU_PAIR("r30_r35", 2, 3);
+QTIP_INST_GU_PAIR("r20_r30", 0, 2);
+
 #undef QTIP_INST_RATE
+#undef QTIP_INST_GU_PAIR

@@ -1,6 +1,10 @@
 // Apple9 Zero-LUT QTIP-256st (L=8) Bitshift Trellis MoE Cache & Metal 3.0 Encoder.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#ifndef ACCELERATE_NEW_LAPACK
+#define ACCELERATE_NEW_LAPACK 1
+#endif
+#include <Accelerate/Accelerate.h>
 #include <CommonCrypto/CommonDigest.h>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -82,12 +86,31 @@ struct alignas(8) QtipMoeLayerRecord {
     uint32_t E;
     uint32_t D;
     uint32_t I;
-    uint32_t rate_u32;
+    uint32_t rate_u32;   // gate_proj QtipRate (and legacy uniform rate when reserved==0)
     uint32_t seed_gu;
     uint32_t seed_dn;
-    uint32_t reserved;
+    uint32_t reserved;   // bits 0..7 = rate_up, bits 8..15 = rate_down (0 => inherit rate_u32)
 };
 static_assert(sizeof(QtipMoeLayerRecord) == 104, "QtipMoeLayerRecord must be 104 bytes");
+
+inline uint32_t pack_record_subrates(QtipRate rg, QtipRate ru, QtipRate rd) noexcept {
+    if (rg == QtipRate::NativeQ4 || (ru == rg && rd == rg)) return 0u;
+    return (static_cast<uint32_t>(ru) & 0xFFu) | ((static_cast<uint32_t>(rd) & 0xFFu) << 8u);
+}
+
+inline void unpack_record_rates(const QtipMoeLayerRecord& r,
+                                QtipRate& out_g, QtipRate& out_u, QtipRate& out_d) noexcept {
+    out_g = static_cast<QtipRate>(r.rate_u32);
+    if (out_g == QtipRate::NativeQ4 || r.reserved == 0u) {
+        out_u = out_g;
+        out_d = out_g;
+        return;
+    }
+    const uint32_t ru_u = r.reserved & 0xFFu;
+    const uint32_t rd_u = (r.reserved >> 8u) & 0xFFu;
+    out_u = (ru_u != 0u) ? static_cast<QtipRate>(ru_u) : out_g;
+    out_d = (rd_u != 0u) ? static_cast<QtipRate>(rd_u) : out_g;
+}
 
 struct ScopedFd {
     int fd = -1;
@@ -235,6 +258,7 @@ std::vector<std::string> list_model_shards(const std::string& model_dir) {
 void compute_fingerprint(const std::vector<ShardFingerprint>& shards,
                          const std::vector<QtipMoeLayerSpec>& specs,
                          QtipMoeMode mode,
+                         const std::string& hessian_path,
                          uint64_t& fp_lo, uint64_t& fp_hi, std::string& hex16) {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
@@ -270,10 +294,26 @@ void compute_fingerprint(const std::vector<ShardFingerprint>& shards,
         feed(&sp.E, sizeof(sp.E));
         feed(&sp.D, sizeof(sp.D));
         feed(&sp.I, sizeof(sp.I));
-        const uint32_t r_u = static_cast<uint32_t>(sp.rate);
+        const uint32_t r_u = static_cast<uint32_t>(sp.eff_rate_gate());
         feed(&r_u, sizeof(r_u));
+        const uint32_t sub_u = pack_record_subrates(sp.eff_rate_gate(), sp.eff_rate_up(), sp.eff_rate_down());
+        if (sub_u != 0u) feed(&sub_u, sizeof(sub_u));
         feed(&sp.seed_gu, sizeof(sp.seed_gu));
         feed(&sp.seed_dn, sizeof(sp.seed_dn));
+    }
+
+    if (!hessian_path.empty()) {
+        struct stat hst{};
+        if (stat(hessian_path.c_str(), &hst) == 0) {
+            feed_str("blk256_ldlq_damp1_hopt_v1");
+            feed_str(fs::path(hessian_path).filename().string());
+            const uint64_t hsz = static_cast<uint64_t>(hst.st_size);
+            const int64_t hm1 = static_cast<int64_t>(hst.st_mtimespec.tv_sec);
+            const int64_t hm2 = static_cast<int64_t>(hst.st_mtimespec.tv_nsec);
+            feed(&hsz, sizeof(hsz));
+            feed(&hm1, sizeof(hm1));
+            feed(&hm2, sizeof(hm2));
+        }
     }
 
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
@@ -592,6 +632,27 @@ void viterbi_encode_block256(const float* blk_in,
     }
 }
 
+// Dequantizes one expert `e` of 3D BF16 `[E, row_stride_rows, K]` (with optional row offset for fused gate_up_proj) into FP32 `[N, K]`.
+void dequant_bf16_expert(const uint8_t* w_bytes, uint32_t e, uint32_t N, uint32_t K,
+                         size_t row_stride_elems, size_t row_offset_elems, float* dst) {
+    const uint8_t* src = w_bytes + (static_cast<size_t>(e) * row_stride_elems + row_offset_elems) * 2u;
+    const size_t total = static_cast<size_t>(N) * K;
+    for (size_t idx = 0u; idx < total; ++idx) {
+        uint16_t raw = 0u;
+        std::memcpy(&raw, src + idx * 2u, 2u);
+        dst[idx] = bf16_to_f32(raw);
+    }
+}
+
+void madvise_dontneed_range(const RawShardMap& m, size_t byte_offset, size_t nbytes, size_t page_size) {
+    if (!m.ptr || m.ptr == MAP_FAILED || nbytes == 0 || page_size == 0) return;
+    const size_t aligned_beg = byte_offset & ~(page_size - 1u);
+    const size_t end = std::min(m.size, byte_offset + nbytes);
+    if (end > aligned_beg) {
+        madvise(reinterpret_cast<uint8_t*>(m.ptr) + aligned_beg, end - aligned_beg, MADV_DONTNEED);
+    }
+}
+
 // Dequantizes one expert `e` of 3D MLX Q4_G64 `[E, N, K/8]` into FP32 `[N, K]`.
 void dequant_q4_g64_expert(const uint8_t* w_bytes, const uint8_t* s_bytes, const uint8_t* b_bytes,
                            DType sb_dtype, uint32_t e, uint32_t N, uint32_t K, float* dst) {
@@ -697,6 +758,192 @@ void proj_byte_sizes(uint32_t E, uint32_t N, uint32_t K, QtipRate rate,
     out_sc_b   = static_cast<size_t>(E) * N * 2u;
 }
 
+// Double-precision length-256 normalized Sylvester Walsh-Hadamard transform (H_256 / 16) for exact Hessian rotation.
+inline void fwht256_inplace_f64(double* v) noexcept {
+    for (uint32_t step = 1u; step < 256u; step <<= 1u) {
+        const uint32_t stride = step << 1u;
+        for (uint32_t i = 0u; i < 256u; i += stride) {
+            for (uint32_t j = 0u; j < step; ++j) {
+                const double a = v[i + j];
+                const double b = v[i + j + step];
+                v[i + j]        = a + b;
+                v[i + j + step] = a - b;
+            }
+        }
+    }
+    constexpr double kInvSqrt256 = 0.0625;
+    for (uint32_t i = 0u; i < 256u; ++i) v[i] *= kInvSqrt256;
+}
+
+struct CalibHessianStore {
+    bool loaded = false;
+    uint32_t num_layers = 0;
+    uint32_t D = 0;
+    uint32_t I = 0;
+    uint64_t total_tokens = 0;
+    std::vector<float> h_gu; // [num_layers, D * D] row-major symmetric
+};
+
+bool load_calib_hessians(const std::string& path, CalibHessianStore& out) {
+    out = CalibHessianStore{};
+    if (path.empty()) return false;
+    ScopedFd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW));
+    if (fd.fd < 0) return false;
+    struct alignas(8) HessHdr {
+        char magic[16];
+        uint32_t version;
+        uint32_t num_layers;
+        uint32_t D;
+        uint32_t I;
+        uint32_t K;
+        uint32_t flags;
+        uint64_t total_tokens;
+        uint64_t total_dn_rows;
+        uint64_t pad0;
+    };
+    HessHdr hdr{};
+    if (pread(fd.fd, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) return false;
+    if (std::memcmp(hdr.magic, "MOMETAL_QTIP_H1\0", 16) != 0 || hdr.version != 1u ||
+        hdr.num_layers == 0u || hdr.D == 0u || (hdr.D % 256u) != 0u) {
+        return false;
+    }
+    const size_t gu_elems = static_cast<size_t>(hdr.num_layers) * hdr.D * hdr.D;
+    out.h_gu.resize(gu_elems);
+    size_t done = 0u;
+    const size_t need = gu_elems * sizeof(float);
+    uint8_t* dst = reinterpret_cast<uint8_t*>(out.h_gu.data());
+    while (done < need) {
+        const size_t chunk = std::min<size_t>(need - done, 64ull * 1024ull * 1024ull);
+        const ssize_t r = pread(fd.fd, dst + done, chunk, static_cast<off_t>(sizeof(hdr) + done));
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            out = CalibHessianStore{};
+            return false;
+        }
+        done += static_cast<size_t>(r);
+    }
+    out.loaded       = true;
+    out.num_layers   = hdr.num_layers;
+    out.D            = hdr.D;
+    out.I            = hdr.I;
+    out.total_tokens = hdr.total_tokens;
+    return true;
+}
+
+// Rotates H (K x K symmetric) by Q = diag(s) * blkdiag(H_256), applies shrunk regularization
+// H_reg = Q^T H Q + damp * mean(diag) * I, and computes exact Block-256 LDL factorization
+// H_reg = L_B D_B L_B^T via Accelerate LAPACK (dpotrf_ + dpotrs_ + cblas_dgemm).
+// Output:
+//   out_h_reg_f32: [K, K] row-major FP32 (for GPU H-optimal scale s*)
+//   out_L_rows[j]: [256, j * 256] row-major FP32 for j = 1..nb-1, containing [L_{j,0} | ... | L_{j,j-1}]
+bool compute_block256_ldl(const float* H_raw,
+                          uint32_t K,
+                          uint32_t seed,
+                          double damp,
+                          std::vector<float>& out_h_reg_f32,
+                          std::vector<std::vector<float>>& out_L_rows) {
+    if (!H_raw || K == 0u || (K % 256u) != 0u) return false;
+    const uint32_t nb = K >> 8u;
+    std::vector<double> signs(K);
+    for (uint32_t k = 0u; k < K; ++k) signs[k] = static_cast<double>(QtipMoeCache::fwht_sign(seed, k));
+
+    // Step 1: tmp[r, :] = fwht256(H_raw[r, :] * s)
+    std::vector<double> tmp(static_cast<size_t>(K) * K);
+    for (uint32_t r = 0u; r < K; ++r) {
+        const float* sr = H_raw + static_cast<size_t>(r) * K;
+        double* dr = tmp.data() + static_cast<size_t>(r) * K;
+        for (uint32_t c = 0u; c < K; ++c) dr[c] = static_cast<double>(sr[c]) * signs[c];
+        for (uint32_t b = 0u; b < nb; ++b) fwht256_inplace_f64(dr + b * 256u);
+    }
+    // Step 2: A[r, c] = tmp[c, r] * s[c], then fwht256 along rows -> A = Q^T H Q
+    std::vector<double> A(static_cast<size_t>(K) * K);
+    for (uint32_t r = 0u; r < K; ++r) {
+        double* dr = A.data() + static_cast<size_t>(r) * K;
+        for (uint32_t c = 0u; c < K; ++c) dr[c] = tmp[static_cast<size_t>(c) * K + r] * signs[c];
+        for (uint32_t b = 0u; b < nb; ++b) fwht256_inplace_f64(dr + b * 256u);
+    }
+    double tr = 0.0;
+    for (uint32_t r = 0u; r < K; ++r) {
+        tr += A[static_cast<size_t>(r) * K + r];
+        for (uint32_t c = r + 1u; c < K; ++c) {
+            const double sym = 0.5 * (A[static_cast<size_t>(r) * K + c] + A[static_cast<size_t>(c) * K + r]);
+            A[static_cast<size_t>(r) * K + c] = sym;
+            A[static_cast<size_t>(c) * K + r] = sym;
+        }
+    }
+    const double hbar = std::max(tr / static_cast<double>(K), 1e-12);
+    const double diag_add = damp * hbar;
+    for (uint32_t r = 0u; r < K; ++r) {
+        A[static_cast<size_t>(r) * K + r] += diag_add;
+    }
+
+    out_h_reg_f32.resize(static_cast<size_t>(K) * K);
+    for (size_t i = 0u; i < A.size(); ++i) out_h_reg_f32[i] = static_cast<float>(A[i]);
+
+    out_L_rows.assign(nb, {});
+    for (uint32_t j = 1u; j < nb; ++j) {
+        out_L_rows[j].assign(256u * static_cast<size_t>(j) * 256u, 0.0f);
+    }
+
+    std::vector<double> Db_col(256u * 256u);
+    std::vector<std::vector<double>> L_cur_col(nb);
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const size_t b0 = static_cast<size_t>(b) * 256u;
+        for (uint32_t r = 0u; r < 256u; ++r) {
+            std::memcpy(Db_col.data() + static_cast<size_t>(r) * 256u,
+                        A.data() + (b0 + r) * K + b0, 256u * sizeof(double));
+        }
+        __LAPACK_int n256 = 256;
+        __LAPACK_int info = 0;
+        char uplo = 'L';
+        dpotrf_(&uplo, &n256, Db_col.data(), &n256, &info);
+        if (info != 0) return false;
+
+        for (uint32_t j = b + 1u; j < nb; ++j) {
+            const size_t j0 = static_cast<size_t>(j) * 256u;
+            L_cur_col[j].resize(256u * 256u);
+            // Copy A[j, b] row-major -> interpreted col-major, this is A[j, b]^T = A[b, j].
+            for (uint32_t r = 0u; r < 256u; ++r) {
+                std::memcpy(L_cur_col[j].data() + static_cast<size_t>(r) * 256u,
+                            A.data() + (j0 + r) * K + b0, 256u * sizeof(double));
+            }
+            dpotrs_(&uplo, &n256, &n256, Db_col.data(), &n256, L_cur_col[j].data(), &n256, &info);
+            if (info != 0) return false;
+            // Result in row-major is exactly L_{j, b} = A_{j, b} D_b^{-1}.
+            float* dst_row = out_L_rows[j].data();
+            const size_t ld_j = static_cast<size_t>(j) * 256u;
+            for (uint32_t r = 0u; r < 256u; ++r) {
+                for (uint32_t c = 0u; c < 256u; ++c) {
+                    dst_row[static_cast<size_t>(r) * ld_j + b0 + c] =
+                        static_cast<float>(L_cur_col[j][static_cast<size_t>(r) * 256u + c]);
+                }
+            }
+        }
+        // Schur complement: A[i, j] -= L[i, b] @ A[b, j] for i, j > b
+        for (uint32_t i = b + 1u; i < nb; ++i) {
+            const size_t i0 = static_cast<size_t>(i) * 256u;
+            for (uint32_t j = i; j < nb; ++j) {
+                const size_t j0 = static_cast<size_t>(j) * 256u;
+                cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            256, 256, 256,
+                            -1.0,
+                            L_cur_col[i].data(), 256,
+                            A.data() + b0 * K + j0, static_cast<int>(K),
+                            1.0,
+                            A.data() + i0 * K + j0, static_cast<int>(K));
+                if (i != j) {
+                    for (uint32_t r = 0u; r < 256u; ++r) {
+                        for (uint32_t c = 0u; c < 256u; ++c) {
+                            A[(j0 + c) * K + (i0 + r)] = A[(i0 + r) * K + (j0 + c)];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool validate_existing_cache(const std::string& path,
                              uint64_t fp_lo, uint64_t fp_hi,
                              QtipMoeMode mode,
@@ -733,32 +980,108 @@ bool validate_existing_cache(const std::string& path,
     for (size_t i = 0; i < specs.size(); ++i) {
         const auto& r = out_records[i];
         const auto& sp = specs[i];
+        QtipRate rg = QtipRate::NativeQ4, ru = QtipRate::NativeQ4, rd = QtipRate::NativeQ4;
+        unpack_record_rates(r, rg, ru, rd);
         if (r.layer_idx != sp.layer_idx || r.E != sp.E || r.D != sp.D || r.I != sp.I ||
-            r.rate_u32 != static_cast<uint32_t>(sp.rate) ||
+            rg != sp.eff_rate_gate() || ru != sp.eff_rate_up() || rd != sp.eff_rate_down() ||
             r.seed_gu != sp.seed_gu || r.seed_dn != sp.seed_dn) {
             return false;
         }
-        if (sp.rate != QtipRate::NativeQ4) {
+        if (rg != QtipRate::NativeQ4) {
             if (r.E == 0u || r.D == 0u || (r.D % 256u) != 0u || r.I == 0u || (r.I % 256u) != 0u) return false;
-            size_t gu_pay_b = 0, gu_tail_b = 0, gu_sc_b = 0;
+            size_t g_pay_b = 0, g_tail_b = 0, g_sc_b = 0;
+            size_t u_pay_b = 0, u_tail_b = 0, u_sc_b = 0;
             size_t dn_pay_b = 0, dn_tail_b = 0, dn_sc_b = 0;
-            proj_byte_sizes(r.E, r.I, r.D, sp.rate, gu_pay_b, gu_tail_b, gu_sc_b);
-            proj_byte_sizes(r.E, r.D, r.I, sp.rate, dn_pay_b, dn_tail_b, dn_sc_b);
+            proj_byte_sizes(r.E, r.I, r.D, rg, g_pay_b, g_tail_b, g_sc_b);
+            proj_byte_sizes(r.E, r.I, r.D, ru, u_pay_b, u_tail_b, u_sc_b);
+            proj_byte_sizes(r.E, r.D, r.I, rd, dn_pay_b, dn_tail_b, dn_sc_b);
             if ((r.off_gate_pay % page_size) != 0u) return false;
-            if (!in_bounds(r.off_gate_pay,  gu_pay_b)  ||
-                !in_bounds(r.off_gate_tail, gu_tail_b) ||
-                !in_bounds(r.off_gate_sc,   gu_sc_b)   ||
-                !in_bounds(r.off_up_pay,    gu_pay_b)  ||
-                !in_bounds(r.off_up_tail,   gu_tail_b) ||
-                !in_bounds(r.off_up_sc,     gu_sc_b)   ||
-                !in_bounds(r.off_dn_pay,    dn_pay_b)  ||
-                !in_bounds(r.off_dn_tail,   dn_tail_b) ||
+            if (!in_bounds(r.off_gate_pay,  g_pay_b)  ||
+                !in_bounds(r.off_gate_tail, g_tail_b) ||
+                !in_bounds(r.off_gate_sc,   g_sc_b)   ||
+                !in_bounds(r.off_up_pay,    u_pay_b)  ||
+                !in_bounds(r.off_up_tail,   u_tail_b) ||
+                !in_bounds(r.off_up_sc,     u_sc_b)   ||
+                !in_bounds(r.off_dn_pay,    dn_pay_b) ||
+                !in_bounds(r.off_dn_tail,   dn_tail_b)||
                 !in_bounds(r.off_dn_sc,     dn_sc_b)) {
                 return false;
             }
         }
     }
     out_file_size = fsz;
+    return true;
+}
+
+bool validate_standalone_bin(const std::string& path,
+                             uint32_t expected_layers,
+                             uint32_t expected_E,
+                             uint32_t expected_D,
+                             uint32_t expected_I,
+                             size_t page_size,
+                             std::vector<QtipMoeLayerRecord>& out_records,
+                             size_t& out_file_size,
+                             QtipMoeMode& out_mode) {
+    ScopedFd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW));
+    if (fd.fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+    const size_t fsz = static_cast<size_t>(st.st_size);
+    if (fsz < sizeof(QtipMoeHeader) || (fsz % page_size) != 0u) return false;
+
+    QtipMoeHeader hdr{};
+    if (pread(fd.fd, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) return false;
+    if (std::memcmp(hdr.magic, kQtipMoeMagic, sizeof(kQtipMoeMagic)) != 0) return false;
+    if (hdr.version != kQtipMoeVersion) return false;
+    if (hdr.num_layers != expected_layers || expected_layers == 0u) return false;
+    if (hdr.total_file_bytes != fsz) return false;
+    if ((hdr.data_start_off % page_size) != 0u) return false;
+
+    const size_t rec_bytes = static_cast<size_t>(expected_layers) * sizeof(QtipMoeLayerRecord);
+    if (sizeof(hdr) + rec_bytes > hdr.data_start_off || hdr.data_start_off > fsz) return false;
+    out_records.resize(expected_layers);
+    if (pread(fd.fd, out_records.data(), rec_bytes, sizeof(hdr)) != static_cast<ssize_t>(rec_bytes)) return false;
+
+    auto in_bounds = [fsz, dstart = static_cast<uint64_t>(hdr.data_start_off)](uint64_t off, size_t sz) -> bool {
+        return off >= dstart && (off % kSectionAlign) == 0u &&
+               off <= static_cast<uint64_t>(fsz) && sz <= fsz - static_cast<size_t>(off);
+    };
+    size_t qtip_count = 0u;
+    for (uint32_t i = 0u; i < expected_layers; ++i) {
+        const auto& r = out_records[i];
+        if (r.layer_idx != i || r.E != expected_E || r.D != expected_D || r.I != expected_I) return false;
+        QtipRate rg = QtipRate::NativeQ4, ru = QtipRate::NativeQ4, rd = QtipRate::NativeQ4;
+        unpack_record_rates(r, rg, ru, rd);
+        if (rg == QtipRate::NativeQ4) continue;
+        uint32_t B = 0, V = 0, pu = 0, ne = 0;
+        if (!qtip_rate_params(rg, B, V, pu, ne) ||
+            !qtip_rate_params(ru, B, V, pu, ne) ||
+            !qtip_rate_params(rd, B, V, pu, ne)) return false;
+        if (r.E == 0u || r.D == 0u || (r.D % 256u) != 0u || r.I == 0u || (r.I % 256u) != 0u) return false;
+        size_t g_pay_b = 0, g_tail_b = 0, g_sc_b = 0;
+        size_t u_pay_b = 0, u_tail_b = 0, u_sc_b = 0;
+        size_t dn_pay_b = 0, dn_tail_b = 0, dn_sc_b = 0;
+        proj_byte_sizes(r.E, r.I, r.D, rg, g_pay_b, g_tail_b, g_sc_b);
+        proj_byte_sizes(r.E, r.I, r.D, ru, u_pay_b, u_tail_b, u_sc_b);
+        proj_byte_sizes(r.E, r.D, r.I, rd, dn_pay_b, dn_tail_b, dn_sc_b);
+        if ((r.off_gate_pay % page_size) != 0u) return false;
+        if (!in_bounds(r.off_gate_pay,  g_pay_b)  ||
+            !in_bounds(r.off_gate_tail, g_tail_b) ||
+            !in_bounds(r.off_gate_sc,   g_sc_b)   ||
+            !in_bounds(r.off_up_pay,    u_pay_b)  ||
+            !in_bounds(r.off_up_tail,   u_tail_b) ||
+            !in_bounds(r.off_up_sc,     u_sc_b)   ||
+            !in_bounds(r.off_dn_pay,    dn_pay_b) ||
+            !in_bounds(r.off_dn_tail,   dn_tail_b)||
+            !in_bounds(r.off_dn_sc,     dn_sc_b)) {
+            return false;
+        }
+        ++qtip_count;
+    }
+    if (qtip_count == 0u) return false;
+    out_file_size = fsz;
+    out_mode = static_cast<QtipMoeMode>(hdr.mode_u32);
+    if (out_mode == QtipMoeMode::Off) out_mode = QtipMoeMode::FisherC;
     return true;
 }
 
@@ -770,7 +1093,8 @@ bool build_cache_file(const std::string& cache_path,
                       size_t page_size,
                       std::vector<QtipMoeLayerRecord>& out_records,
                       size_t& out_file_size,
-                      MetalContext* ctx = nullptr) {
+                      MetalContext* ctx = nullptr,
+                      const std::string& hessian_path = "") {
     const auto t0 = std::chrono::steady_clock::now();
 
     // 1. Mmap source safetensors shards read-only and parse tensor index.
@@ -851,11 +1175,93 @@ bool build_cache_file(const std::string& cache_path,
         return false;
     };
 
+    auto find_bf16_experts = [&](uint32_t layer_idx, uint32_t E, uint32_t D, uint32_t I,
+                                 const RawTensorLoc*& out_wg, size_t& out_g_stride, size_t& out_g_off,
+                                 const RawTensorLoc*& out_wu, size_t& out_u_stride, size_t& out_u_off,
+                                 const RawTensorLoc*& out_wd) -> bool {
+        const std::string ls = std::to_string(layer_idx);
+        const std::string pfxs[3] = {
+            "model.language_model.layers." + ls + ".mlp.experts",
+            "language_model.model.layers." + ls + ".mlp.experts",
+            "model.layers." + ls + ".mlp.experts",
+        };
+        for (const auto& ep : pfxs) {
+            // Down projection: BF16 [E, D, I]
+            const RawTensorLoc* wd = nullptr;
+            for (const char* suf : {".down_proj", ".down_proj.weight"}) {
+                auto it = index.find(ep + suf);
+                if (it != index.end() && it->second.dtype == DType::BF16 && it->second.shape.size() == 3 &&
+                    it->second.shape[0] == static_cast<int64_t>(E) &&
+                    it->second.shape[1] == static_cast<int64_t>(D) &&
+                    it->second.shape[2] == static_cast<int64_t>(I) &&
+                    it->second.nbytes == static_cast<size_t>(E) * D * I * 2u) {
+                    wd = &it->second;
+                    break;
+                }
+            }
+            if (!wd) continue;
+
+            // Fused gate_up_proj: BF16 [E, 2*I, D] (rows [0..I) = gate, [I..2*I) = up)
+            for (const char* suf : {".gate_up_proj", ".gate_up_proj.weight"}) {
+                auto it = index.find(ep + suf);
+                if (it != index.end() && it->second.dtype == DType::BF16 && it->second.shape.size() == 3 &&
+                    it->second.shape[0] == static_cast<int64_t>(E) &&
+                    it->second.shape[1] == static_cast<int64_t>(2u * I) &&
+                    it->second.shape[2] == static_cast<int64_t>(D) &&
+                    it->second.nbytes == static_cast<size_t>(E) * (2u * I) * D * 2u) {
+                    out_wg = &it->second;
+                    out_g_stride = static_cast<size_t>(2u * I) * D;
+                    out_g_off    = 0u;
+                    out_wu = &it->second;
+                    out_u_stride = static_cast<size_t>(2u * I) * D;
+                    out_u_off    = static_cast<size_t>(I) * D;
+                    out_wd = wd;
+                    return true;
+                }
+            }
+            // Separate gate_proj + up_proj: BF16 [E, I, D]
+            const RawTensorLoc* wg = nullptr;
+            const RawTensorLoc* wu = nullptr;
+            for (const char* suf : {".gate_proj", ".gate_proj.weight"}) {
+                auto it = index.find(ep + suf);
+                if (it != index.end() && it->second.dtype == DType::BF16 && it->second.shape.size() == 3 &&
+                    it->second.shape[0] == static_cast<int64_t>(E) &&
+                    it->second.shape[1] == static_cast<int64_t>(I) &&
+                    it->second.shape[2] == static_cast<int64_t>(D) &&
+                    it->second.nbytes == static_cast<size_t>(E) * I * D * 2u) {
+                    wg = &it->second;
+                    break;
+                }
+            }
+            for (const char* suf : {".up_proj", ".up_proj.weight"}) {
+                auto it = index.find(ep + suf);
+                if (it != index.end() && it->second.dtype == DType::BF16 && it->second.shape.size() == 3 &&
+                    it->second.shape[0] == static_cast<int64_t>(E) &&
+                    it->second.shape[1] == static_cast<int64_t>(I) &&
+                    it->second.shape[2] == static_cast<int64_t>(D) &&
+                    it->second.nbytes == static_cast<size_t>(E) * I * D * 2u) {
+                    wu = &it->second;
+                    break;
+                }
+            }
+            if (wg && wu) {
+                out_wg = wg; out_g_stride = static_cast<size_t>(I) * D; out_g_off = 0u;
+                out_wu = wu; out_u_stride = static_cast<size_t>(I) * D; out_u_off = 0u;
+                out_wd = wd;
+                return true;
+            }
+        }
+        return false;
+    };
+
     struct LayerSource {
         size_t spec_idx = 0;
+        bool   is_bf16  = false;
         const RawTensorLoc* wg = nullptr; const RawTensorLoc* sg = nullptr; const RawTensorLoc* bg = nullptr;
         const RawTensorLoc* wu = nullptr; const RawTensorLoc* su = nullptr; const RawTensorLoc* bu = nullptr;
         const RawTensorLoc* wd = nullptr; const RawTensorLoc* sd = nullptr; const RawTensorLoc* bd = nullptr;
+        size_t g_stride_elems = 0; size_t g_off_elems = 0;
+        size_t u_stride_elems = 0; size_t u_off_elems = 0;
     };
 
     struct ChunkTask {
@@ -874,19 +1280,24 @@ bool build_cache_file(const std::string& cache_path,
 
     constexpr uint32_t kExpChunk = 4u;
     size_t qtip_layer_count = 0u;
+    size_t bf16_layer_count = 0u;
 
     for (size_t i = 0; i < specs.size(); ++i) {
         const auto& sp = specs[i];
+        const QtipRate rg = sp.eff_rate_gate();
+        const QtipRate ru = sp.eff_rate_up();
+        const QtipRate rd = sp.eff_rate_down();
         QtipMoeLayerRecord rec{};
         rec.layer_idx = sp.layer_idx;
         rec.E         = sp.E;
         rec.D         = sp.D;
         rec.I         = sp.I;
-        rec.rate_u32  = static_cast<uint32_t>(sp.rate);
+        rec.rate_u32  = static_cast<uint32_t>(rg);
         rec.seed_gu   = sp.seed_gu;
         rec.seed_dn   = sp.seed_dn;
+        rec.reserved  = pack_record_subrates(rg, ru, rd);
 
-        if (sp.rate == QtipRate::NativeQ4) {
+        if (rg == QtipRate::NativeQ4) {
             out_records[i] = rec;
             continue;
         }
@@ -896,24 +1307,32 @@ bool build_cache_file(const std::string& cache_path,
 
         LayerSource src;
         src.spec_idx = i;
-        if (!find_q4_3d(sp.src_prefix, "gate_proj", sp.E, sp.I, sp.D, src.wg, src.sg, src.bg) ||
-            !find_q4_3d(sp.src_prefix, "up_proj",   sp.E, sp.I, sp.D, src.wu, src.su, src.bu) ||
-            !find_q4_3d(sp.src_prefix, "down_proj", sp.E, sp.D, sp.I, src.wd, src.sd, src.bd)) {
+        if (find_bf16_experts(sp.layer_idx, sp.E, sp.D, sp.I,
+                              src.wg, src.g_stride_elems, src.g_off_elems,
+                              src.wu, src.u_stride_elems, src.u_off_elems,
+                              src.wd)) {
+            src.is_bf16 = true;
+            ++bf16_layer_count;
+        } else if (!find_q4_3d(sp.src_prefix, "gate_proj", sp.E, sp.I, sp.D, src.wg, src.sg, src.bg) ||
+                   !find_q4_3d(sp.src_prefix, "up_proj",   sp.E, sp.I, sp.D, src.wu, src.su, src.bu) ||
+                   !find_q4_3d(sp.src_prefix, "down_proj", sp.E, sp.D, sp.I, src.wd, src.sd, src.bd)) {
             return false;
         }
 
-        size_t gu_pay_b = 0, gu_tail_b = 0, gu_sc_b = 0;
+        size_t g_pay_b = 0, g_tail_b = 0, g_sc_b = 0;
+        size_t u_pay_b = 0, u_tail_b = 0, u_sc_b = 0;
         size_t dn_pay_b = 0, dn_tail_b = 0, dn_sc_b = 0;
-        proj_byte_sizes(sp.E, sp.I, sp.D, sp.rate, gu_pay_b, gu_tail_b, gu_sc_b);
-        proj_byte_sizes(sp.E, sp.D, sp.I, sp.rate, dn_pay_b, dn_tail_b, dn_sc_b);
+        proj_byte_sizes(sp.E, sp.I, sp.D, rg, g_pay_b, g_tail_b, g_sc_b);
+        proj_byte_sizes(sp.E, sp.I, sp.D, ru, u_pay_b, u_tail_b, u_sc_b);
+        proj_byte_sizes(sp.E, sp.D, sp.I, rd, dn_pay_b, dn_tail_b, dn_sc_b);
 
         cur_off = align_up(cur_off, layer_align);
-        rec.off_gate_pay  = cur_off; cur_off += align_up(gu_pay_b,  kSectionAlign);
-        rec.off_gate_tail = cur_off; cur_off += align_up(gu_tail_b, kSectionAlign);
-        rec.off_gate_sc   = cur_off; cur_off += align_up(gu_sc_b,   kSectionAlign);
-        rec.off_up_pay    = cur_off; cur_off += align_up(gu_pay_b,  kSectionAlign);
-        rec.off_up_tail   = cur_off; cur_off += align_up(gu_tail_b, kSectionAlign);
-        rec.off_up_sc     = cur_off; cur_off += align_up(gu_sc_b,   kSectionAlign);
+        rec.off_gate_pay  = cur_off; cur_off += align_up(g_pay_b,   kSectionAlign);
+        rec.off_gate_tail = cur_off; cur_off += align_up(g_tail_b,  kSectionAlign);
+        rec.off_gate_sc   = cur_off; cur_off += align_up(g_sc_b,    kSectionAlign);
+        rec.off_up_pay    = cur_off; cur_off += align_up(u_pay_b,   kSectionAlign);
+        rec.off_up_tail   = cur_off; cur_off += align_up(u_tail_b,  kSectionAlign);
+        rec.off_up_sc     = cur_off; cur_off += align_up(u_sc_b,    kSectionAlign);
         rec.off_dn_pay    = cur_off; cur_off += align_up(dn_pay_b,  kSectionAlign);
         rec.off_dn_tail   = cur_off; cur_off += align_up(dn_tail_b, kSectionAlign);
         rec.off_dn_sc     = cur_off; cur_off = align_up(cur_off + dn_sc_b, layer_align);
@@ -944,13 +1363,29 @@ bool build_cache_file(const std::string& cache_path,
         }
     }
 
-    // 3. Precompute codebooks for all rates present in specs.
+    // 3. Precompute codebooks for all rates present in specs (gate, up, down).
     std::unordered_map<uint8_t, CodebookSoaF32> codebooks;
-    for (const auto& sp : specs) {
-        if (sp.rate == QtipRate::NativeQ4) continue;
-        const uint8_t rk = static_cast<uint8_t>(sp.rate);
+    auto ensure_cb = [&](QtipRate r) {
+        if (r == QtipRate::NativeQ4) return;
+        const uint8_t rk = static_cast<uint8_t>(r);
         if (codebooks.find(rk) == codebooks.end()) {
-            codebooks.emplace(rk, make_codebook_soa_f32(sp.rate));
+            codebooks.emplace(rk, make_codebook_soa_f32(r));
+        }
+    };
+    for (const auto& sp : specs) {
+        ensure_cb(sp.eff_rate_gate());
+        ensure_cb(sp.eff_rate_up());
+        ensure_cb(sp.eff_rate_down());
+    }
+
+    CalibHessianStore hess;
+    if (!hessian_path.empty()) {
+        if (load_calib_hessians(hessian_path, hess)) {
+            std::fprintf(stderr, "[qtip-moe] Loaded calibrated Hessians (%uL D=%u, %llu tok) from %s -> GPU Block-256 LDLQ + H-opt scale\n",
+                         hess.num_layers, hess.D, static_cast<unsigned long long>(hess.total_tokens), hessian_path.c_str());
+        } else {
+            std::fprintf(stderr, "[qtip-moe] Warning: failed to load Hessians from %s; falling back to data-free Viterbi\n",
+                         hessian_path.c_str());
         }
     }
 
@@ -981,9 +1416,11 @@ bool build_cache_file(const std::string& cache_path,
 #endif
     if (ftruncate(out_fd.fd, static_cast<off_t>(total_bytes)) != 0) { cleanup_tmp(); return false; }
 
-    std::fprintf(stderr, "[qtip-moe] Building %.2f MiB QTIP-256st cache (%zu/%zu QTIP layers, mode=%s, backend=%s) -> %s ...\n",
+    std::fprintf(stderr, "[qtip-moe] Building %.2f MiB QTIP-256st cache (%zu/%zu QTIP layers, src=%s, mode=%s, backend=%s) -> %s ...\n",
                  double(total_bytes) / (1024.0 * 1024.0),
-                 qtip_layer_count, specs.size(), qtip_moe_mode_name(mode),
+                 qtip_layer_count, specs.size(),
+                 (bf16_layer_count == qtip_layer_count && qtip_layer_count > 0) ? "bf16" : "q4",
+                 qtip_moe_mode_name(mode),
                  ctx ? "metal-gpu" : "cpu-neon", cache_path.c_str());
 
     bool gpu_done = false;
@@ -1019,12 +1456,27 @@ bool build_cache_file(const std::string& cache_path,
                 load_enc_pso("qtip_enc_viterbi_r30"),
                 load_enc_pso("qtip_enc_viterbi_r35"),
             };
+            id<MTLComputePipelineState> pso_vit_ldlq[4] = {
+                load_enc_pso("qtip_enc_viterbi_ldlq_r20"),
+                load_enc_pso("qtip_enc_viterbi_ldlq_r25"),
+                load_enc_pso("qtip_enc_viterbi_ldlq_r30"),
+                load_enc_pso("qtip_enc_viterbi_ldlq_r35"),
+            };
+            id<MTLComputePipelineState> pso_gemm  = load_enc_pso("qtip_enc_gemm_f32");
+            id<MTLComputePipelineState> pso_scale = load_enc_pso("qtip_enc_opt_scale_f32");
 
+            const bool use_ldlq_gpu = hess.loaded && (pso_gemm != nil) && (pso_scale != nil);
             bool pso_ok = (pso_prep != nil);
             for (const auto& sp : specs) {
-                if (sp.rate == QtipRate::NativeQ4) continue;
-                const int ri = rate_idx_for(sp.rate);
-                if (ri < 0 || ri >= 4 || pso_vit[ri] == nil) { pso_ok = false; break; }
+                if (sp.eff_rate_gate() == QtipRate::NativeQ4) continue;
+                for (QtipRate rr : {sp.eff_rate_gate(), sp.eff_rate_up(), sp.eff_rate_down()}) {
+                    const int ri = rate_idx_for(rr);
+                    if (ri < 0 || ri >= 4 || pso_vit[ri] == nil || (use_ldlq_gpu && pso_vit_ldlq[ri] == nil)) {
+                        pso_ok = false;
+                        break;
+                    }
+                }
+                if (!pso_ok) break;
             }
 
             if (pso_ok) {
@@ -1033,6 +1485,16 @@ bool build_cache_file(const std::string& cache_path,
                 };
                 struct QtipEncVitParamsHost {
                     uint32_t E_chunk, N, n_kblks, pad0;
+                };
+                struct QtipEncLdlqVitParamsHost {
+                    uint32_t E_chunk, N, K, kb, write_err, pad0, pad1, pad2;
+                };
+                struct QtipEncGemmParamsHost {
+                    uint32_t M, N, K, ldA, ldB, ldC;
+                    float alpha, beta;
+                };
+                struct QtipEncScaleParamsHost {
+                    uint32_t R, K, has_qh, pad0;
                 };
                 struct GpuCodebookBufs {
                     id<MTLBuffer> e0  = nil;
@@ -1054,24 +1516,31 @@ bool build_cache_file(const std::string& cache_path,
                 }
 
                 constexpr uint32_t kGpuExpChunk = 16u;
-                size_t max_w_b = 0, max_sb_b = 0, max_rot_b = 0, max_norm_b = 0;
-                size_t max_pay_b = 0, max_tail_b = 0, max_sc_b = 0;
+                size_t max_w_b = 4096u, max_sb_b = 4096u, max_rot_b = 0, max_norm_b = 0;
+                size_t max_pay_b = 0, max_tail_b = 0, max_sc_b = 0, max_err_b = 4096u;
                 for (const auto& src : sources) {
                     const auto& sp = specs[src.spec_idx];
-                    const auto& cb = codebooks.at(static_cast<uint8_t>(sp.rate));
                     const uint32_t ec = std::min(kGpuExpChunk, sp.E);
-                    auto upd = [&](uint32_t N, uint32_t K) {
+                    auto upd = [&](uint32_t N, uint32_t K, QtipRate r) {
+                        const auto& cb = codebooks.at(static_cast<uint8_t>(r));
                         const size_t n_kblks = K / 256u;
-                        max_w_b    = std::max(max_w_b,    static_cast<size_t>(ec) * N * (K / 8u) * 4u);
-                        max_sb_b   = std::max(max_sb_b,   static_cast<size_t>(ec) * N * (K / 64u) * 2u);
+                        const size_t w_need = src.is_bf16
+                            ? (static_cast<size_t>(ec) * N * K * 2u)
+                            : (static_cast<size_t>(ec) * N * (K / 8u) * 4u);
+                        max_w_b    = std::max(max_w_b,    w_need);
+                        if (!src.is_bf16) {
+                            max_sb_b = std::max(max_sb_b, static_cast<size_t>(ec) * N * (K / 64u) * 2u);
+                        }
                         max_rot_b  = std::max(max_rot_b,  static_cast<size_t>(ec) * N * K * sizeof(float));
                         max_norm_b = std::max(max_norm_b, static_cast<size_t>(ec) * N * K * sizeof(uint16_t));
                         max_pay_b  = std::max(max_pay_b,  static_cast<size_t>(ec) * N * n_kblks * cb.pay_u32 * sizeof(uint32_t));
                         max_tail_b = std::max(max_tail_b, static_cast<size_t>(ec) * N * n_kblks);
                         max_sc_b   = std::max(max_sc_b,   static_cast<size_t>(ec) * N * sizeof(uint16_t));
+                        max_err_b  = std::max(max_err_b,  static_cast<size_t>(ec) * N * 256u * sizeof(float));
                     };
-                    upd(sp.I, sp.D);
-                    upd(sp.D, sp.I);
+                    upd(sp.I, sp.D, sp.eff_rate_gate());
+                    upd(sp.I, sp.D, sp.eff_rate_up());
+                    upd(sp.D, sp.I, sp.eff_rate_down());
                 }
 
                 id<MTLBuffer> w_buf    = alloc_ok ? [dev newBufferWithLength:max_w_b    options:shared_opts] : nil;
@@ -1082,71 +1551,189 @@ bool build_cache_file(const std::string& cache_path,
                 id<MTLBuffer> pay_buf  = alloc_ok ? [dev newBufferWithLength:max_pay_b  options:shared_opts] : nil;
                 id<MTLBuffer> tail_buf = alloc_ok ? [dev newBufferWithLength:max_tail_b options:shared_opts] : nil;
                 id<MTLBuffer> sc_buf   = alloc_ok ? [dev newBufferWithLength:max_sc_b   options:shared_opts] : nil;
+                id<MTLBuffer> u_buf    = (alloc_ok && use_ldlq_gpu) ? [dev newBufferWithLength:max_rot_b options:MTLResourceStorageModePrivate] : nil;
+                id<MTLBuffer> qu_buf   = (alloc_ok && use_ldlq_gpu) ? [dev newBufferWithLength:max_rot_b options:MTLResourceStorageModePrivate] : nil;
+                id<MTLBuffer> qh_buf   = (alloc_ok && use_ldlq_gpu) ? [dev newBufferWithLength:max_rot_b options:MTLResourceStorageModePrivate] : nil;
+                id<MTLBuffer> err_buf  = (alloc_ok && use_ldlq_gpu) ? [dev newBufferWithLength:max_err_b options:MTLResourceStorageModePrivate] : nil;
 
-                if (alloc_ok && w_buf && s_buf && b_buf && rot_buf && norm_buf && pay_buf && tail_buf && sc_buf) {
+                const bool ldlq_bufs_ok = !use_ldlq_gpu || (u_buf && qu_buf && qh_buf && err_buf);
+                if (alloc_ok && w_buf && s_buf && b_buf && rot_buf && norm_buf && pay_buf && tail_buf && sc_buf && ldlq_bufs_ok) {
                     bool gpu_ok = true;
                     for (size_t si = 0; si < sources.size() && gpu_ok; ++si) {
                         @autoreleasepool {
                             const LayerSource& src = sources[si];
                             const QtipMoeLayerSpec& sp = specs[src.spec_idx];
                             const QtipMoeLayerRecord& rec = out_records[src.spec_idx];
-                            const auto& cb = codebooks.at(static_cast<uint8_t>(sp.rate));
-                            const auto& gb = gpu_cbs.at(static_cast<uint8_t>(sp.rate));
-                            const int ri = rate_idx_for(sp.rate);
-                            id<MTLComputePipelineState> pso_v = pso_vit[ri];
 
-                            auto run_proj = [&](const RawTensorLoc* lw, const RawTensorLoc* ls, const RawTensorLoc* lb,
+                            // Precompute Block-256 LDL for this layer's gate/up Hessian (once per layer, ~8 ms on CPU!).
+                            id<MTLBuffer> h_reg_buf = nil;
+                            std::vector<id<MTLBuffer>> l_row_bufs;
+                            bool layer_has_gu_ldlq = false;
+                            if (use_ldlq_gpu && sp.layer_idx < hess.num_layers && sp.D == hess.D && (sp.D % 256u) == 0u) {
+                                std::vector<float> h_reg_f32;
+                                std::vector<std::vector<float>> L_rows;
+                                const float* h_ptr = hess.h_gu.data() + static_cast<size_t>(sp.layer_idx) * sp.D * sp.D;
+                                constexpr double kLdlqDamp = 1.0; // Verified within 0.02 dB of oracle across all 40 layers
+                                if (compute_block256_ldl(h_ptr, sp.D, sp.seed_gu, kLdlqDamp, h_reg_f32, L_rows)) {
+                                    h_reg_buf = [dev newBufferWithBytes:h_reg_f32.data()
+                                                                 length:h_reg_f32.size() * sizeof(float)
+                                                                options:shared_opts];
+                                    l_row_bufs.resize(L_rows.size(), nil);
+                                    bool l_ok = (h_reg_buf != nil);
+                                    for (size_t j = 1u; j < L_rows.size() && l_ok; ++j) {
+                                        l_row_bufs[j] = [dev newBufferWithBytes:L_rows[j].data()
+                                                                         length:L_rows[j].size() * sizeof(float)
+                                                                        options:shared_opts];
+                                        if (!l_row_bufs[j]) l_ok = false;
+                                    }
+                                    layer_has_gu_ldlq = l_ok;
+                                }
+                            }
+
+                            auto run_proj = [&](QtipRate proj_rate, bool apply_gu_ldlq, bool apply_opt_scale,
+                                                const RawTensorLoc* lw, const RawTensorLoc* ls, const RawTensorLoc* lb,
+                                                size_t bf16_row_stride_elems, size_t bf16_row_off_elems,
                                                 uint32_t N, uint32_t K, uint32_t seed,
                                                 uint64_t off_pay, uint64_t off_tail, uint64_t off_sc) -> bool {
+                                const auto& cb = codebooks.at(static_cast<uint8_t>(proj_rate));
+                                const auto& gb = gpu_cbs.at(static_cast<uint8_t>(proj_rate));
+                                const int ri = rate_idx_for(proj_rate);
+                                id<MTLComputePipelineState> pso_v  = pso_vit[ri];
+                                id<MTLComputePipelineState> pso_vl = pso_vit_ldlq[ri];
+
                                 const uint8_t* wp   = reinterpret_cast<const uint8_t*>(maps[lw->shard_idx].ptr) + lw->byte_offset;
-                                const uint8_t* sp_b = reinterpret_cast<const uint8_t*>(maps[ls->shard_idx].ptr) + ls->byte_offset;
-                                const uint8_t* bp_b = reinterpret_cast<const uint8_t*>(maps[lb->shard_idx].ptr) + lb->byte_offset;
+                                const uint8_t* sp_b = (!src.is_bf16 && ls) ? (reinterpret_cast<const uint8_t*>(maps[ls->shard_idx].ptr) + ls->byte_offset) : nullptr;
+                                const uint8_t* bp_b = (!src.is_bf16 && lb) ? (reinterpret_cast<const uint8_t*>(maps[lb->shard_idx].ptr) + lb->byte_offset) : nullptr;
 
                                 const uint32_t n_kblks     = K / 256u;
                                 const size_t exp_w_bytes   = static_cast<size_t>(N) * (K / 8u) * 4u;
                                 const size_t exp_sb_bytes  = static_cast<size_t>(N) * (K / 64u) * 2u;
+                                const size_t exp_bf16_b    = static_cast<size_t>(N) * K * 2u;
                                 const size_t exp_pay_bytes = static_cast<size_t>(N) * n_kblks * cb.pay_u32 * 4u;
                                 const size_t exp_tail_b    = static_cast<size_t>(N) * n_kblks;
                                 const size_t exp_sc_bytes  = static_cast<size_t>(N) * 2u;
-                                const uint32_t sb_fp16     = (ls->dtype == DType::F16) ? 1u : 0u;
+                                const uint32_t sb_fp16     = (!src.is_bf16 && ls && ls->dtype == DType::F16) ? 1u : 0u;
+                                const uint32_t is_bf16_u   = src.is_bf16 ? 1u : 0u;
 
                                 for (uint32_t e0 = 0u; e0 < sp.E; e0 += kGpuExpChunk) {
                                     @autoreleasepool {
                                         const uint32_t ec = std::min(kGpuExpChunk, sp.E - e0);
-                                        std::memcpy([w_buf contents], wp   + static_cast<size_t>(e0) * exp_w_bytes,  static_cast<size_t>(ec) * exp_w_bytes);
-                                        std::memcpy([s_buf contents], sp_b + static_cast<size_t>(e0) * exp_sb_bytes, static_cast<size_t>(ec) * exp_sb_bytes);
-                                        std::memcpy([b_buf contents], bp_b + static_cast<size_t>(e0) * exp_sb_bytes, static_cast<size_t>(ec) * exp_sb_bytes);
+                                        const uint32_t R  = ec * N;
+                                        if (src.is_bf16) {
+                                            uint8_t* wdst = reinterpret_cast<uint8_t*>([w_buf contents]);
+                                            if (bf16_row_stride_elems == static_cast<size_t>(N) * K && bf16_row_off_elems == 0u) {
+                                                std::memcpy(wdst, wp + static_cast<size_t>(e0) * exp_bf16_b, static_cast<size_t>(ec) * exp_bf16_b);
+                                            } else {
+                                                for (uint32_t ee = 0u; ee < ec; ++ee) {
+                                                    const size_t src_off = (static_cast<size_t>(e0 + ee) * bf16_row_stride_elems + bf16_row_off_elems) * 2u;
+                                                    std::memcpy(wdst + static_cast<size_t>(ee) * exp_bf16_b, wp + src_off, exp_bf16_b);
+                                                }
+                                            }
+                                        } else {
+                                            std::memcpy([w_buf contents], wp   + static_cast<size_t>(e0) * exp_w_bytes,  static_cast<size_t>(ec) * exp_w_bytes);
+                                            std::memcpy([s_buf contents], sp_b + static_cast<size_t>(e0) * exp_sb_bytes, static_cast<size_t>(ec) * exp_sb_bytes);
+                                            std::memcpy([b_buf contents], bp_b + static_cast<size_t>(e0) * exp_sb_bytes, static_cast<size_t>(ec) * exp_sb_bytes);
+                                        }
 
                                         id<MTLCommandBuffer> cbuf = [q commandBuffer];
                                         if (!cbuf) return false;
-                                        id<MTLComputeCommandEncoder> enc = [cbuf computeCommandEncoder];
-                                        if (!enc) return false;
+                                        {
+                                            id<MTLComputeCommandEncoder> enc = [cbuf computeCommandEncoder];
+                                            if (!enc) return false;
+                                            QtipEncPrepParamsHost pp{ec, N, K, seed, sb_fp16, is_bf16_u, 0u, 0u};
+                                            [enc setComputePipelineState:pso_prep];
+                                            [enc setBuffer:w_buf    offset:0 atIndex:0];
+                                            [enc setBuffer:s_buf    offset:0 atIndex:1];
+                                            [enc setBuffer:b_buf    offset:0 atIndex:2];
+                                            [enc setBuffer:rot_buf  offset:0 atIndex:3];
+                                            [enc setBuffer:norm_buf offset:0 atIndex:4];
+                                            [enc setBuffer:sc_buf   offset:0 atIndex:5];
+                                            [enc setBytes:&pp length:sizeof(pp) atIndex:6];
+                                            [enc dispatchThreadgroups:MTLSizeMake(N, ec, 1)
+                                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                                            if (!use_ldlq_gpu || (!apply_gu_ldlq && !apply_opt_scale)) {
+                                                QtipEncVitParamsHost vp{ec, N, n_kblks, 0u};
+                                                [enc setComputePipelineState:pso_v];
+                                                [enc setBuffer:norm_buf offset:0 atIndex:0];
+                                                [enc setBuffer:gb.e0    offset:0 atIndex:1];
+                                                [enc setBuffer:gb.e1    offset:0 atIndex:2];
+                                                [enc setBuffer:gb.en2   offset:0 atIndex:3];
+                                                [enc setBuffer:pay_buf  offset:0 atIndex:4];
+                                                [enc setBuffer:tail_buf offset:0 atIndex:5];
+                                                [enc setBytes:&vp length:sizeof(vp) atIndex:6];
+                                                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ec) * N * n_kblks, 1, 1)
+                                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                            }
+                                            [enc endEncoding];
+                                        }
 
-                                        QtipEncPrepParamsHost pp{ec, N, K, seed, sb_fp16, 0u, 0u, 0u};
-                                        [enc setComputePipelineState:pso_prep];
-                                        [enc setBuffer:w_buf    offset:0 atIndex:0];
-                                        [enc setBuffer:s_buf    offset:0 atIndex:1];
-                                        [enc setBuffer:b_buf    offset:0 atIndex:2];
-                                        [enc setBuffer:rot_buf  offset:0 atIndex:3];
-                                        [enc setBuffer:norm_buf offset:0 atIndex:4];
-                                        [enc setBuffer:sc_buf   offset:0 atIndex:5];
-                                        [enc setBytes:&pp length:sizeof(pp) atIndex:6];
-                                        [enc dispatchThreadgroups:MTLSizeMake(N, ec, 1)
-                                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                                        if (use_ldlq_gpu && (apply_gu_ldlq || apply_opt_scale)) {
+                                            if (apply_gu_ldlq) {
+                                                // Blit W_rot -> U (exact initial LDLQ target)
+                                                id<MTLBlitCommandEncoder> blit = [cbuf blitCommandEncoder];
+                                                if (!blit) return false;
+                                                [blit copyFromBuffer:rot_buf sourceOffset:0 toBuffer:u_buf destinationOffset:0
+                                                                size:static_cast<size_t>(R) * K * sizeof(float)];
+                                                [blit endEncoding];
+                                            }
+                                            id<MTLComputeCommandEncoder> enc = [cbuf computeCommandEncoder];
+                                            if (!enc) return false;
+                                            id<MTLBuffer> u_src = apply_gu_ldlq ? u_buf : rot_buf;
+                                            for (int kb = static_cast<int>(n_kblks) - 1; kb >= 0; --kb) {
+                                                const uint32_t write_err = (apply_gu_ldlq && kb > 0) ? 1u : 0u;
+                                                QtipEncLdlqVitParamsHost lvp{ec, N, K, static_cast<uint32_t>(kb), write_err, 0u, 0u, 0u};
+                                                [enc setComputePipelineState:pso_vl];
+                                                [enc setBuffer:u_src    offset:0 atIndex:0];
+                                                [enc setBuffer:rot_buf  offset:0 atIndex:1];
+                                                [enc setBuffer:sc_buf   offset:0 atIndex:2];
+                                                [enc setBuffer:gb.e0    offset:0 atIndex:3];
+                                                [enc setBuffer:gb.e1    offset:0 atIndex:4];
+                                                [enc setBuffer:gb.en2   offset:0 atIndex:5];
+                                                [enc setBuffer:pay_buf  offset:0 atIndex:6];
+                                                [enc setBuffer:tail_buf offset:0 atIndex:7];
+                                                [enc setBuffer:qu_buf   offset:0 atIndex:8];
+                                                [enc setBuffer:err_buf  offset:0 atIndex:9];
+                                                [enc setBytes:&lvp length:sizeof(lvp) atIndex:10];
+                                                [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1)
+                                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                                        QtipEncVitParamsHost vp{ec, N, n_kblks, 0u};
-                                        [enc setComputePipelineState:pso_v];
-                                        [enc setBuffer:norm_buf offset:0 atIndex:0];
-                                        [enc setBuffer:gb.e0    offset:0 atIndex:1];
-                                        [enc setBuffer:gb.e1    offset:0 atIndex:2];
-                                        [enc setBuffer:gb.en2   offset:0 atIndex:3];
-                                        [enc setBuffer:pay_buf  offset:0 atIndex:4];
-                                        [enc setBuffer:tail_buf offset:0 atIndex:5];
-                                        [enc setBytes:&vp length:sizeof(vp) atIndex:6];
-                                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ec) * N * n_kblks, 1, 1)
-                                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                                if (write_err != 0u) {
+                                                    // Exact Block-LDLQ feedback: U[:, 0:kb*256] -= ERR_BLK @ L_rows[kb]
+                                                    const uint32_t prev_cols = static_cast<uint32_t>(kb) * 256u;
+                                                    QtipEncGemmParamsHost gp{R, prev_cols, 256u, 256u, prev_cols, K, -1.0f, 1.0f};
+                                                    [enc setComputePipelineState:pso_gemm];
+                                                    [enc setBuffer:err_buf        offset:0 atIndex:0];
+                                                    [enc setBuffer:l_row_bufs[kb] offset:0 atIndex:1];
+                                                    [enc setBuffer:u_buf          offset:0 atIndex:2];
+                                                    [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                                                    [enc dispatchThreadgroups:MTLSizeMake((prev_cols + 31u) / 32u, (R + 31u) / 32u, 1)
+                                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                                }
+                                            }
+                                            if (apply_gu_ldlq && h_reg_buf != nil) {
+                                                // QH = Q_UNIT @ H_reg
+                                                QtipEncGemmParamsHost gp{R, K, K, K, K, K, 1.0f, 0.0f};
+                                                [enc setComputePipelineState:pso_gemm];
+                                                [enc setBuffer:qu_buf    offset:0 atIndex:0];
+                                                [enc setBuffer:h_reg_buf offset:0 atIndex:1];
+                                                [enc setBuffer:qh_buf    offset:0 atIndex:2];
+                                                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                                                [enc dispatchThreadgroups:MTLSizeMake((K + 31u) / 32u, (R + 31u) / 32u, 1)
+                                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                            }
+                                            // Exact H-optimal (gate/up) or Euclidean-optimal (down) row scale s*
+                                            QtipEncScaleParamsHost sp_h{R, K, (apply_gu_ldlq && h_reg_buf != nil) ? 1u : 0u, 0u};
+                                            [enc setComputePipelineState:pso_scale];
+                                            [enc setBuffer:qu_buf  offset:0 atIndex:0];
+                                            [enc setBuffer:qh_buf  offset:0 atIndex:1];
+                                            [enc setBuffer:rot_buf offset:0 atIndex:2];
+                                            [enc setBuffer:sc_buf  offset:0 atIndex:3];
+                                            [enc setBytes:&sp_h length:sizeof(sp_h) atIndex:4];
+                                            [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1)
+                                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                                            [enc endEncoding];
+                                        }
 
-                                        [enc endEncoding];
                                         [cbuf commit];
                                         [cbuf waitUntilCompleted];
                                         if ([cbuf status] != MTLCommandBufferStatusCompleted) {
@@ -1168,11 +1755,25 @@ bool build_cache_file(const std::string& cache_path,
                                 return true;
                             };
 
-                            if (!run_proj(src.wg, src.sg, src.bg, sp.I, sp.D, sp.seed_gu, rec.off_gate_pay, rec.off_gate_tail, rec.off_gate_sc) ||
-                                !run_proj(src.wu, src.su, src.bu, sp.I, sp.D, sp.seed_gu, rec.off_up_pay,   rec.off_up_tail,   rec.off_up_sc)   ||
-                                !run_proj(src.wd, src.sd, src.bd, sp.D, sp.I, sp.seed_dn, rec.off_dn_pay,   rec.off_dn_tail,   rec.off_dn_sc)) {
+                            if (!run_proj(sp.eff_rate_gate(), layer_has_gu_ldlq, use_ldlq_gpu,
+                                          src.wg, src.sg, src.bg, src.g_stride_elems, src.g_off_elems, sp.I, sp.D, sp.seed_gu,
+                                          rec.off_gate_pay, rec.off_gate_tail, rec.off_gate_sc) ||
+                                !run_proj(sp.eff_rate_up(), layer_has_gu_ldlq, use_ldlq_gpu,
+                                          src.wu, src.su, src.bu, src.u_stride_elems, src.u_off_elems, sp.I, sp.D, sp.seed_gu,
+                                          rec.off_up_pay,   rec.off_up_tail,   rec.off_up_sc)   ||
+                                !run_proj(sp.eff_rate_down(), false, use_ldlq_gpu,
+                                          src.wd, src.sd, src.bd, static_cast<size_t>(sp.D) * sp.I, 0u, sp.D, sp.I, sp.seed_dn,
+                                          rec.off_dn_pay,   rec.off_dn_tail,   rec.off_dn_sc)) {
                                 gpu_ok = false;
                                 break;
+                            }
+                            // Release clean page-cache pages for finished BF16 tensors so 106 GiB checkpoints stay low-RSS.
+                            if (src.is_bf16) {
+                                madvise_dontneed_range(maps[src.wg->shard_idx], src.wg->byte_offset, src.wg->nbytes, page_size);
+                                if (src.wu != src.wg) {
+                                    madvise_dontneed_range(maps[src.wu->shard_idx], src.wu->byte_offset, src.wu->nbytes, page_size);
+                                }
+                                madvise_dontneed_range(maps[src.wd->shard_idx], src.wd->byte_offset, src.wd->nbytes, page_size);
                             }
                             if (((si + 1u) % 4u) == 0u || (si + 1u) == sources.size()) {
                                 const double el_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1214,14 +1815,16 @@ bool build_cache_file(const std::string& cache_path,
                     const LayerSource& src = sources[tk.src_idx];
                     const QtipMoeLayerSpec& sp = specs[src.spec_idx];
                     const QtipMoeLayerRecord& rec = out_records[src.spec_idx];
-                    const CodebookSoaF32& cb = codebooks.at(static_cast<uint8_t>(sp.rate));
 
-                    auto process_proj = [&](const RawTensorLoc* lw, const RawTensorLoc* ls, const RawTensorLoc* lb,
+                    auto process_proj = [&](QtipRate proj_rate,
+                                            const RawTensorLoc* lw, const RawTensorLoc* ls, const RawTensorLoc* lb,
+                                            size_t bf16_row_stride_elems, size_t bf16_row_off_elems,
                                             uint32_t N, uint32_t K, uint32_t seed,
                                             uint64_t off_pay, uint64_t off_tail, uint64_t off_sc) -> bool {
+                        const CodebookSoaF32& cb = codebooks.at(static_cast<uint8_t>(proj_rate));
                         const uint8_t* wp = reinterpret_cast<const uint8_t*>(maps[lw->shard_idx].ptr) + lw->byte_offset;
-                        const uint8_t* sp_b = reinterpret_cast<const uint8_t*>(maps[ls->shard_idx].ptr) + ls->byte_offset;
-                        const uint8_t* bp_b = reinterpret_cast<const uint8_t*>(maps[lb->shard_idx].ptr) + lb->byte_offset;
+                        const uint8_t* sp_b = (!src.is_bf16 && ls) ? (reinterpret_cast<const uint8_t*>(maps[ls->shard_idx].ptr) + ls->byte_offset) : nullptr;
+                        const uint8_t* bp_b = (!src.is_bf16 && lb) ? (reinterpret_cast<const uint8_t*>(maps[lb->shard_idx].ptr) + lb->byte_offset) : nullptr;
 
                         const size_t n_kblks   = K / 256u;
                         const size_t exp_pay_u = static_cast<size_t>(N) * n_kblks * cb.pay_u32;
@@ -1235,7 +1838,11 @@ bool build_cache_file(const std::string& cache_path,
 
                         for (uint32_t ee = 0u; ee < tk.ec; ++ee) {
                             const uint32_t e = tk.e0 + ee;
-                            dequant_q4_g64_expert(wp, sp_b, bp_b, ls->dtype, e, N, K, mat_f32.data());
+                            if (src.is_bf16) {
+                                dequant_bf16_expert(wp, e, N, K, bf16_row_stride_elems, bf16_row_off_elems, mat_f32.data());
+                            } else {
+                                dequant_q4_g64_expert(wp, sp_b, bp_b, ls->dtype, e, N, K, mat_f32.data());
+                            }
                             encode_expert_matrix_into(
                                 mat_f32.data(), N, K, cb, seed, /*apply_fwht=*/true, *vsc, row_buf,
                                 pay_c.data()  + static_cast<size_t>(ee) * exp_pay_u,
@@ -1252,9 +1859,9 @@ bool build_cache_file(const std::string& cache_path,
                                pwrite_all(out_fd.fd, reinterpret_cast<const uint8_t*>(sc_c.data()),   sc_c.size() * 2u,  s_off);
                     };
 
-                    if (!process_proj(src.wg, src.sg, src.bg, sp.I, sp.D, sp.seed_gu, rec.off_gate_pay, rec.off_gate_tail, rec.off_gate_sc) ||
-                        !process_proj(src.wu, src.su, src.bu, sp.I, sp.D, sp.seed_gu, rec.off_up_pay,   rec.off_up_tail,   rec.off_up_sc)   ||
-                        !process_proj(src.wd, src.sd, src.bd, sp.D, sp.I, sp.seed_dn, rec.off_dn_pay,   rec.off_dn_tail,   rec.off_dn_sc)) {
+                    if (!process_proj(sp.eff_rate_gate(), src.wg, src.sg, src.bg, src.g_stride_elems, src.g_off_elems, sp.I, sp.D, sp.seed_gu, rec.off_gate_pay, rec.off_gate_tail, rec.off_gate_sc) ||
+                        !process_proj(sp.eff_rate_up(),   src.wu, src.su, src.bu, src.u_stride_elems, src.u_off_elems, sp.I, sp.D, sp.seed_gu, rec.off_up_pay,   rec.off_up_tail,   rec.off_up_sc)   ||
+                        !process_proj(sp.eff_rate_down(), src.wd, src.sd, src.bd, static_cast<size_t>(sp.D) * sp.I, 0u, sp.D, sp.I, sp.seed_dn, rec.off_dn_pay,   rec.off_dn_tail,   rec.off_dn_sc)) {
                         failed.store(true, std::memory_order_release);
                         break;
                     }
@@ -1309,6 +1916,7 @@ void QtipMoeCache::release() {
     @autoreleasepool {
         ready_ = false;
         last_open_was_hit_ = false;
+        mode_ = QtipMoeMode::Off;
         last_open_ms_ = 0.0;
         layers_.clear();
         for (auto& sr : sub_ranges_) sr.mtl_buffer = nil;
@@ -1351,6 +1959,36 @@ std::vector<QtipMoeLayerSpec> QtipMoeCache::build_qwen4_specs(QtipMoeMode mode,
                 break;
             case QtipMoeMode::FisherE:
                 sp.rate = is_endpoint ? QtipRate::NativeQ4 : QtipRate::R30;
+                break;
+            case QtipMoeMode::Fisher2:
+                sp.rate = is_endpoint ? QtipRate::NativeQ4 : (is_near_end ? QtipRate::R25 : QtipRate::R20);
+                break;
+            case QtipMoeMode::Fisher16G:
+                if (is_endpoint) {
+                    sp.rate = QtipRate::NativeQ4;
+                } else if (is_near_end) {
+                    sp.rate = QtipRate::R25; sp.rate_up = QtipRate::R25; sp.rate_down = QtipRate::R35;
+                } else {
+                    sp.rate = QtipRate::R20; sp.rate_up = QtipRate::R20; sp.rate_down = QtipRate::R30;
+                }
+                break;
+            case QtipMoeMode::FisherW3:
+                if (is_endpoint) {
+                    sp.rate = QtipRate::NativeQ4;
+                } else if (is_near_end) {
+                    sp.rate = QtipRate::R25; sp.rate_up = QtipRate::R30; sp.rate_down = QtipRate::R35;
+                } else {
+                    sp.rate = QtipRate::R20; sp.rate_up = QtipRate::R25; sp.rate_down = QtipRate::R30;
+                }
+                break;
+            case QtipMoeMode::FisherHQ:
+                if (is_endpoint) {
+                    sp.rate = QtipRate::NativeQ4;
+                } else if (is_near_end) {
+                    sp.rate = QtipRate::R30; sp.rate_up = QtipRate::R35; sp.rate_down = QtipRate::R35;
+                } else {
+                    sp.rate = QtipRate::R25; sp.rate_up = QtipRate::R30; sp.rate_down = QtipRate::R35;
+                }
                 break;
             case QtipMoeMode::Uniform20:
                 sp.rate = QtipRate::R20;
@@ -1501,7 +2139,9 @@ bool QtipMoeCache::open_or_build(id device_id,
                                  const std::vector<QtipMoeLayerSpec>& specs,
                                  QtipMoeMode mode,
                                  const std::string& cache_dir_override,
-                                 MetalContext* ctx) {
+                                 MetalContext* ctx,
+                                 const std::string& bf16_src_dir,
+                                 const std::string& hessian_path) {
     @autoreleasepool {
         const auto t_start = std::chrono::steady_clock::now();
         release();
@@ -1509,7 +2149,8 @@ bool QtipMoeCache::open_or_build(id device_id,
         id<MTLDevice> device = device_id;
         const size_t page_size = std::max<size_t>(kSectionAlign, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
 
-        const std::vector<std::string> shard_paths = list_model_shards(model_dir);
+        const std::string src_dir = !bf16_src_dir.empty() ? bf16_src_dir : model_dir;
+        const std::vector<std::string> shard_paths = list_model_shards(src_dir);
         if (shard_paths.empty()) return false;
         std::vector<ShardFingerprint> shards;
         shards.reserve(shard_paths.size());
@@ -1526,7 +2167,7 @@ bool QtipMoeCache::open_or_build(id device_id,
 
         uint64_t fp_lo = 0, fp_hi = 0;
         std::string hex16;
-        compute_fingerprint(shards, specs, mode, fp_lo, fp_hi, hex16);
+        compute_fingerprint(shards, specs, mode, hessian_path, fp_lo, fp_hi, hex16);
 
         const std::string cdir = resolve_cache_dir(cache_dir_override);
         if (cdir.empty()) return false;
@@ -1534,7 +2175,9 @@ bool QtipMoeCache::open_or_build(id device_id,
         fs::create_directories(cdir, ec);
         if (ec) return false;
 
-        cache_path_ = cdir + "/qtip_moe_" + qtip_moe_mode_name(mode) + "_" + hex16 + ".bin";
+        const std::string src_tag = (!bf16_src_dir.empty() ? "bf16_" : "") +
+                                    (!hessian_path.empty() ? std::string("ldlq_") : std::string(""));
+        cache_path_ = cdir + "/qtip_moe_" + src_tag + qtip_moe_mode_name(mode) + "_" + hex16 + ".bin";
         const std::string lock_path = cache_path_ + ".lock";
         ScopedFd lock_fd(open(lock_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0644));
         if (lock_fd.fd < 0) return false;
@@ -1551,7 +2194,7 @@ bool QtipMoeCache::open_or_build(id device_id,
         bool valid = validate_existing_cache(cache_path_, fp_lo, fp_hi, mode, specs, page_size, records, fsz);
         const bool was_hit = valid;
         if (!valid) {
-            valid = build_cache_file(cache_path_, shards, specs, mode, fp_lo, fp_hi, page_size, records, fsz, ctx);
+            valid = build_cache_file(cache_path_, shards, specs, mode, fp_lo, fp_hi, page_size, records, fsz, ctx, hessian_path);
         }
         if (!valid || fsz == 0) return false;
 
@@ -1580,10 +2223,11 @@ bool QtipMoeCache::open_or_build(id device_id,
             size_t len = std::min(fsz - pos, max_buf);
             if (pos + len < fsz) {
                 for (const auto& r : records) {
-                    const QtipRate rate = static_cast<QtipRate>(r.rate_u32);
-                    if (rate == QtipRate::NativeQ4) continue;
+                    QtipRate rg = QtipRate::NativeQ4, ru = QtipRate::NativeQ4, rd = QtipRate::NativeQ4;
+                    unpack_record_rates(r, rg, ru, rd);
+                    if (rg == QtipRate::NativeQ4) continue;
                     size_t dn_pay_b = 0, dn_tail_b = 0, dn_sc_b = 0;
-                    proj_byte_sizes(r.E, r.D, r.I, rate, dn_pay_b, dn_tail_b, dn_sc_b);
+                    proj_byte_sizes(r.E, r.D, r.I, rd, dn_pay_b, dn_tail_b, dn_sc_b);
                     const size_t r_end = align_up(r.off_dn_sc + dn_sc_b, page_size);
                     if (r.off_gate_pay < pos + len && r_end > pos + len) {
                         len = static_cast<size_t>(r.off_gate_pay) - pos;
@@ -1613,38 +2257,44 @@ bool QtipMoeCache::open_or_build(id device_id,
             return {};
         };
 
-        layers_.resize(specs.size());
+        layers_.resize(records.size());
         size_t active_qtip = 0u;
-        for (size_t i = 0; i < specs.size(); ++i) {
+        for (size_t i = 0; i < records.size(); ++i) {
             const auto& r = records[i];
             QtipMoeLayerView lv;
             lv.layer_idx = r.layer_idx;
             lv.E         = r.E;
             lv.D         = r.D;
             lv.I         = r.I;
-            lv.rate      = static_cast<QtipRate>(r.rate_u32);
+            QtipRate rg = QtipRate::NativeQ4, ru = QtipRate::NativeQ4, rd = QtipRate::NativeQ4;
+            unpack_record_rates(r, rg, ru, rd);
+            lv.rate      = rg;
+            lv.rate_up   = ru;
+            lv.rate_down = rd;
             lv.seed_gu   = r.seed_gu;
             lv.seed_dn   = r.seed_dn;
 
             if (lv.rate != QtipRate::NativeQ4) {
-                size_t gu_pay_b = 0, gu_tail_b = 0, gu_sc_b = 0;
+                size_t g_pay_b = 0, g_tail_b = 0, g_sc_b = 0;
+                size_t u_pay_b = 0, u_tail_b = 0, u_sc_b = 0;
                 size_t dn_pay_b = 0, dn_tail_b = 0, dn_sc_b = 0;
-                proj_byte_sizes(r.E, r.I, r.D, lv.rate, gu_pay_b, gu_tail_b, gu_sc_b);
-                proj_byte_sizes(r.E, r.D, r.I, lv.rate, dn_pay_b, dn_tail_b, dn_sc_b);
+                proj_byte_sizes(r.E, r.I, r.D, rg, g_pay_b, g_tail_b, g_sc_b);
+                proj_byte_sizes(r.E, r.I, r.D, ru, u_pay_b, u_tail_b, u_sc_b);
+                proj_byte_sizes(r.E, r.D, r.I, rd, dn_pay_b, dn_tail_b, dn_sc_b);
 
-                lv.gate.pay    = make_tv(r.off_gate_pay,  gu_pay_b,  DType::U32);
-                lv.gate.tail   = make_tv(r.off_gate_tail, gu_tail_b, DType::U8);
-                lv.gate.scales = make_tv(r.off_gate_sc,   gu_sc_b,   DType::F16);
+                lv.gate.pay    = make_tv(r.off_gate_pay,  g_pay_b,  DType::U32);
+                lv.gate.tail   = make_tv(r.off_gate_tail, g_tail_b, DType::U8);
+                lv.gate.scales = make_tv(r.off_gate_sc,   g_sc_b,   DType::F16);
                 lv.gate.N = r.I; lv.gate.K = r.D;
 
-                lv.up.pay      = make_tv(r.off_up_pay,    gu_pay_b,  DType::U32);
-                lv.up.tail     = make_tv(r.off_up_tail,   gu_tail_b, DType::U8);
-                lv.up.scales   = make_tv(r.off_up_sc,     gu_sc_b,   DType::F16);
+                lv.up.pay      = make_tv(r.off_up_pay,    u_pay_b,  DType::U32);
+                lv.up.tail     = make_tv(r.off_up_tail,   u_tail_b, DType::U8);
+                lv.up.scales   = make_tv(r.off_up_sc,     u_sc_b,   DType::F16);
                 lv.up.N = r.I; lv.up.K = r.D;
 
-                lv.down.pay    = make_tv(r.off_dn_pay,    dn_pay_b,  DType::U32);
-                lv.down.tail   = make_tv(r.off_dn_tail,   dn_tail_b, DType::U8);
-                lv.down.scales = make_tv(r.off_dn_sc,     dn_sc_b,   DType::F16);
+                lv.down.pay    = make_tv(r.off_dn_pay,    dn_pay_b, DType::U32);
+                lv.down.tail   = make_tv(r.off_dn_tail,   dn_tail_b,DType::U8);
+                lv.down.scales = make_tv(r.off_dn_sc,     dn_sc_b,  DType::F16);
                 lv.down.N = r.D; lv.down.K = r.I;
 
                 if (!lv.valid()) { release(); return false; }
@@ -1654,6 +2304,7 @@ bool QtipMoeCache::open_or_build(id device_id,
         }
 
         mapped_bytes_      = fsz;
+        mode_              = mode;
         last_open_was_hit_ = was_hit;
         last_open_ms_      = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
         ready_             = true;
@@ -1664,6 +2315,171 @@ bool QtipMoeCache::open_or_build(id device_id,
                      sub_ranges_.size(), sub_ranges_.size() == 1 ? "" : "s");
         return true;
     }
+}
+
+bool QtipMoeCache::open_standalone(id device_id,
+                                   const std::string& bin_path,
+                                   uint32_t expected_layers,
+                                   uint32_t expected_E,
+                                   uint32_t expected_D,
+                                   uint32_t expected_I) {
+    @autoreleasepool {
+        const auto t_start = std::chrono::steady_clock::now();
+        release();
+        if (bin_path.empty() || !device_id) return false;
+        id<MTLDevice> device = device_id;
+        const size_t page_size = std::max<size_t>(kSectionAlign, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+
+        std::vector<QtipMoeLayerRecord> records;
+        size_t fsz = 0;
+        QtipMoeMode detected_mode = QtipMoeMode::Off;
+        if (!validate_standalone_bin(bin_path, expected_layers, expected_E, expected_D, expected_I,
+                                     page_size, records, fsz, detected_mode)) {
+            return false;
+        }
+
+        ScopedFd fd(open(bin_path.c_str(), O_RDONLY | O_NOFOLLOW));
+        if (fd.fd < 0) return false;
+        void* ptr = mmap(nullptr, fsz, PROT_READ, MAP_SHARED, fd.fd, 0);
+        if (ptr == MAP_FAILED) return false;
+        fd.reset();
+
+        cache_path_   = bin_path;
+        region_       = std::make_shared<MmapRegion>();
+        region_->ptr  = ptr;
+        region_->size = fsz;
+        file_size_    = fsz;
+
+        const size_t max_buf = std::max<size_t>(page_size, static_cast<size_t>([device maxBufferLength]) & ~(page_size - 1u));
+        size_t pos = 0;
+        while (pos < fsz) {
+            size_t len = std::min(fsz - pos, max_buf);
+            if (pos + len < fsz) {
+                for (const auto& r : records) {
+                    QtipRate rg = QtipRate::NativeQ4, ru = QtipRate::NativeQ4, rd = QtipRate::NativeQ4;
+                    unpack_record_rates(r, rg, ru, rd);
+                    if (rg == QtipRate::NativeQ4) continue;
+                    size_t dn_pay_b = 0, dn_tail_b = 0, dn_sc_b = 0;
+                    proj_byte_sizes(r.E, r.D, r.I, rd, dn_pay_b, dn_tail_b, dn_sc_b);
+                    const size_t r_end = align_up(r.off_dn_sc + dn_sc_b, page_size);
+                    if (r.off_gate_pay < pos + len && r_end > pos + len) {
+                        len = static_cast<size_t>(r.off_gate_pay) - pos;
+                        break;
+                    }
+                }
+            }
+            if (len == 0) { release(); return false; }
+            id<MTLBuffer> mb = make_nocopy_buffer(device, region_, pos, len);
+            if (!mb) { release(); return false; }
+            sub_ranges_.push_back(MappedSubRange{pos, len, mb});
+            pos += len;
+        }
+
+        auto make_tv = [&](uint64_t off, size_t nb, DType dt) -> TensorView {
+            for (const auto& sr : sub_ranges_) {
+                if (off >= sr.offset && off + nb <= sr.offset + sr.length) {
+                    TensorView tv;
+                    tv.buffer   = sr.mtl_buffer;
+                    tv.offset   = static_cast<size_t>(off - sr.offset);
+                    tv.nbytes   = nb;
+                    tv.host_ptr = reinterpret_cast<const uint8_t*>(region_->ptr) + off;
+                    tv.dtype    = dt;
+                    return tv;
+                }
+            }
+            return {};
+        };
+
+        layers_.resize(records.size());
+        size_t active_qtip = 0u;
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto& r = records[i];
+            QtipMoeLayerView lv;
+            lv.layer_idx = r.layer_idx;
+            lv.E         = r.E;
+            lv.D         = r.D;
+            lv.I         = r.I;
+            QtipRate rg = QtipRate::NativeQ4, ru = QtipRate::NativeQ4, rd = QtipRate::NativeQ4;
+            unpack_record_rates(r, rg, ru, rd);
+            lv.rate      = rg;
+            lv.rate_up   = ru;
+            lv.rate_down = rd;
+            lv.seed_gu   = r.seed_gu;
+            lv.seed_dn   = r.seed_dn;
+
+            if (lv.rate != QtipRate::NativeQ4) {
+                size_t g_pay_b = 0, g_tail_b = 0, g_sc_b = 0;
+                size_t u_pay_b = 0, u_tail_b = 0, u_sc_b = 0;
+                size_t dn_pay_b = 0, dn_tail_b = 0, dn_sc_b = 0;
+                proj_byte_sizes(r.E, r.I, r.D, rg, g_pay_b, g_tail_b, g_sc_b);
+                proj_byte_sizes(r.E, r.I, r.D, ru, u_pay_b, u_tail_b, u_sc_b);
+                proj_byte_sizes(r.E, r.D, r.I, rd, dn_pay_b, dn_tail_b, dn_sc_b);
+
+                lv.gate.pay    = make_tv(r.off_gate_pay,  g_pay_b,  DType::U32);
+                lv.gate.tail   = make_tv(r.off_gate_tail, g_tail_b, DType::U8);
+                lv.gate.scales = make_tv(r.off_gate_sc,   g_sc_b,   DType::F16);
+                lv.gate.N = r.I; lv.gate.K = r.D;
+
+                lv.up.pay      = make_tv(r.off_up_pay,    u_pay_b,  DType::U32);
+                lv.up.tail     = make_tv(r.off_up_tail,   u_tail_b, DType::U8);
+                lv.up.scales   = make_tv(r.off_up_sc,     u_sc_b,   DType::F16);
+                lv.up.N = r.I; lv.up.K = r.D;
+
+                lv.down.pay    = make_tv(r.off_dn_pay,    dn_pay_b, DType::U32);
+                lv.down.tail   = make_tv(r.off_dn_tail,   dn_tail_b,DType::U8);
+                lv.down.scales = make_tv(r.off_dn_sc,     dn_sc_b,  DType::F16);
+                lv.down.N = r.D; lv.down.K = r.I;
+
+                if (!lv.valid()) { release(); return false; }
+                ++active_qtip;
+            }
+            layers_[i] = std::move(lv);
+        }
+
+        mapped_bytes_      = fsz;
+        mode_              = detected_mode;
+        last_open_was_hit_ = true;
+        last_open_ms_      = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+        ready_             = true;
+
+        std::fprintf(stderr, "[qtip-moe] Opened standalone QTIP-256st weights (%s, %.2f ms): %.2f MiB (%zu/%zu QTIP layers, %zu MTLBuffer%s)\n",
+                     qtip_moe_mode_name(mode_), last_open_ms_,
+                     double(fsz) / (1024.0 * 1024.0), active_qtip, layers_.size(),
+                     sub_ranges_.size(), sub_ranges_.size() == 1 ? "" : "s");
+        return true;
+    }
+}
+
+bool QtipMoeCache::export_standalone_bin(const std::string& src_dir,
+                                         const std::vector<QtipMoeLayerSpec>& specs,
+                                         QtipMoeMode mode,
+                                         const std::string& out_bin_path,
+                                         MetalContext* ctx,
+                                         const std::string& hessian_path) {
+    if (src_dir.empty() || specs.empty() || out_bin_path.empty()) return false;
+    const size_t page_size = std::max<size_t>(kSectionAlign, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+    const std::vector<std::string> shard_paths = list_model_shards(src_dir);
+    if (shard_paths.empty()) return false;
+    std::vector<ShardFingerprint> shards;
+    shards.reserve(shard_paths.size());
+    for (const auto& sp : shard_paths) {
+        struct stat st{};
+        if (stat(sp.c_str(), &st) != 0) return false;
+        shards.push_back(ShardFingerprint{
+            sp, fs::path(sp).filename().string(),
+            static_cast<uint64_t>(st.st_size),
+            static_cast<int64_t>(st.st_mtimespec.tv_sec),
+            static_cast<int64_t>(st.st_mtimespec.tv_nsec)
+        });
+    }
+    std::error_code ec;
+    const fs::path parent = fs::path(out_bin_path).parent_path();
+    if (!parent.empty()) fs::create_directories(parent, ec);
+    if (ec) return false;
+    std::vector<QtipMoeLayerRecord> records;
+    size_t fsz = 0;
+    return build_cache_file(out_bin_path, shards, specs, mode, /*fp_lo=*/0ull, /*fp_hi=*/0ull,
+                            page_size, records, fsz, ctx, hessian_path);
 }
 
 const QtipMoeLayerView& QtipMoeCache::layer(size_t idx) const {
@@ -1700,8 +2516,11 @@ void QtipMoeEncoder::release() {
         ready_ = false;
         pso_fwht256_ = pso_bucket_sort_ = pso_reduce_weighted_ = pso_reduce_inject_ = pso_reduce_sh_buf_ = pso_add_shared_ = nil;
         for (int i = 0; i < 4; ++i) {
-            pso_m1_gu_[i] = pso_m1_dn_[i] = pso_m1_dn_inject_[i] = nil;
-            pso_moe_gu_sparse_[i] = pso_moe_gu_dense_[i] = pso_moe_gu_dense16_[i] = nil;
+            for (int j = 0; j < 4; ++j) {
+                pso_m1_gu_[i][j] = nil;
+                pso_moe_gu_sparse_[i][j] = pso_moe_gu_dense_[i][j] = pso_moe_gu_dense16_[i][j] = nil;
+            }
+            pso_m1_dn_[i] = pso_m1_dn_inject_[i] = nil;
             pso_moe_dn_sparse_[i] = pso_moe_dn_dense_[i] = pso_moe_dn_dense16_[i] = nil;
             pso_dequant_[i] = nil;
         }
@@ -1756,23 +2575,37 @@ bool QtipMoeEncoder::init(MetalContext& ctx,
 
         for (int i = 0; i < 4; ++i) {
             const std::string tag = kTags[i];
-            pso_m1_gu_[i]          = load_pso("qtip_m1_gu_" + tag);
-            pso_m1_dn_[i]          = load_pso("qtip_m1_dn_" + tag);
-            pso_m1_dn_inject_[i]   = load_pso("qtip_m1_dn_inject_" + tag);
-            pso_moe_gu_sparse_[i]  = load_pso("qtip_moe_gu_sparse_" + tag);
-            pso_moe_gu_dense_[i]   = load_pso("qtip_moe_gu_dense_" + tag);
-            pso_moe_gu_dense16_[i] = load_pso("qtip_moe_gu_dense16_" + tag);
-            pso_moe_dn_sparse_[i]  = load_pso("qtip_moe_dn_sparse_" + tag);
-            pso_moe_dn_dense_[i]   = load_pso("qtip_moe_dn_dense_" + tag);
-            pso_moe_dn_dense16_[i] = load_pso("qtip_moe_dn_dense16_" + tag);
-            pso_dequant_[i]        = load_pso("qtip_dequant_" + tag);
+            pso_m1_gu_[i][i]          = load_pso("qtip_m1_gu_" + tag);
+            pso_m1_dn_[i]             = load_pso("qtip_m1_dn_" + tag);
+            pso_m1_dn_inject_[i]      = load_pso("qtip_m1_dn_inject_" + tag);
+            pso_moe_gu_sparse_[i][i]  = load_pso("qtip_moe_gu_sparse_" + tag);
+            pso_moe_gu_dense_[i][i]   = load_pso("qtip_moe_gu_dense_" + tag);
+            pso_moe_gu_dense16_[i][i] = load_pso("qtip_moe_gu_dense16_" + tag);
+            pso_moe_dn_sparse_[i]     = load_pso("qtip_moe_dn_sparse_" + tag);
+            pso_moe_dn_dense_[i]      = load_pso("qtip_moe_dn_dense_" + tag);
+            pso_moe_dn_dense16_[i]    = load_pso("qtip_moe_dn_dense16_" + tag);
+            pso_dequant_[i]           = load_pso("qtip_dequant_" + tag);
 
-            if (!pso_m1_gu_[i] || !pso_m1_dn_[i] || !pso_m1_dn_inject_[i] ||
-                !pso_moe_gu_sparse_[i] || !pso_moe_gu_dense_[i] || !pso_moe_gu_dense16_[i] ||
+            if (!pso_m1_gu_[i][i] || !pso_m1_dn_[i] || !pso_m1_dn_inject_[i] ||
+                !pso_moe_gu_sparse_[i][i] || !pso_moe_gu_dense_[i][i] || !pso_moe_gu_dense16_[i][i] ||
                 !pso_moe_dn_sparse_[i] || !pso_moe_dn_dense_[i] || !pso_moe_dn_dense16_[i] || !pso_dequant_[i]) {
                 release();
                 return false;
             }
+        }
+        // Load Wave-3 asymmetric Fisher-Rao Gate<Up pairs.
+        constexpr struct { int g; int u; const char* tag; } kAsymPairs[4] = {
+            {0, 1, "r20_r25"},
+            {1, 2, "r25_r30"},
+            {2, 3, "r30_r35"},
+            {0, 2, "r20_r30"},
+        };
+        for (const auto& ap : kAsymPairs) {
+            const std::string tag = ap.tag;
+            pso_m1_gu_[ap.g][ap.u]          = load_pso("qtip_m1_gu_" + tag);
+            pso_moe_gu_sparse_[ap.g][ap.u]  = load_pso("qtip_moe_gu_sparse_" + tag);
+            pso_moe_gu_dense_[ap.g][ap.u]   = load_pso("qtip_moe_gu_dense_" + tag);
+            pso_moe_gu_dense16_[ap.g][ap.u] = load_pso("qtip_moe_gu_dense16_" + tag);
         }
 
         const size_t max_slots = static_cast<size_t>(max_m_) * top_k_;
@@ -1869,8 +2702,11 @@ void QtipMoeEncoder::encode_moe(id enc_id,
                                 size_t ids_offset,
                                 size_t wts_offset,
                                 size_t out_offset) const {
-    const int rs = rate_slot(lv.rate);
-    if (!ready_ || !lv.valid() || rs < 0 || M == 0u || M > max_m_) {
+    const int rs_g = rate_slot(lv.eff_rate_gate());
+    const int rs_u = rate_slot(lv.eff_rate_up());
+    const int rs_d = rate_slot(lv.eff_rate_down());
+    if (!ready_ || !lv.valid() || rs_g < 0 || rs_u < 0 || rs_d < 0 ||
+        pso_m1_gu_[rs_g][rs_u] == nil || M == 0u || M > max_m_) {
         throw std::runtime_error("QtipMoeEncoder::encode_moe: invalid state, layer, or M");
     }
     if (lv.E != E_ || lv.D != D_ || lv.I != I_) {
@@ -1890,7 +2726,7 @@ void QtipMoeEncoder::encode_moe(id enc_id,
     const QtipMoeParams mp{E_, D_, I_, M, top_k_, 0u, lv.seed_gu, lv.seed_dn};
 
     if (M == 1u) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m1_gu_[rs]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m1_gu_[rs_g][rs_u]];
         set_tv(lv.gate.pay,    0);
         set_tv(lv.gate.tail,   1);
         set_tv(lv.gate.scales, 2);
@@ -1905,7 +2741,7 @@ void QtipMoeEncoder::encode_moe(id enc_id,
             threadsPerThreadgroup:MTLSizeMake(512u, 1u, 1u)];
         barrier();
 
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m1_dn_[rs]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m1_dn_[rs_d]];
         set_tv(lv.down.pay,    0);
         set_tv(lv.down.tail,   1);
         set_tv(lv.down.scales, 2);
@@ -1934,40 +2770,8 @@ void QtipMoeEncoder::encode_moe(id enc_id,
     encode_fwht256(enc_id, x_buf, x_rot_, M, D_, lv.seed_gu, x_offset);
     barrier();
 
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_sparse_[rs]];
-    set_tv(lv.gate.pay,    0);
-    set_tv(lv.gate.tail,   1);
-    set_tv(lv.gate.scales, 2);
-    set_tv(lv.up.pay,      3);
-    set_tv(lv.up.tail,     4);
-    set_tv(lv.up.scales,   5);
-    [enc setBuffer:(id<MTLBuffer>)x_rot_        offset:0 atIndex:6];
-    [enc setBuffer:(id<MTLBuffer>)items_sparse_ offset:0 atIndex:7];
-    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:8];
-    [enc setBuffer:(id<MTLBuffer>)mid_          offset:0 atIndex:9];
-    [enc setBytes:&mp length:sizeof(mp) atIndex:10];
-    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
-                           indirectBufferOffset:0u
-                          threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_dense_[rs]];
-    set_tv(lv.gate.pay,    0);
-    set_tv(lv.gate.tail,   1);
-    set_tv(lv.gate.scales, 2);
-    set_tv(lv.up.pay,      3);
-    set_tv(lv.up.tail,     4);
-    set_tv(lv.up.scales,   5);
-    [enc setBuffer:(id<MTLBuffer>)x_rot_        offset:0 atIndex:6];
-    [enc setBuffer:(id<MTLBuffer>)items_dense_  offset:0 atIndex:7];
-    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:8];
-    [enc setBuffer:(id<MTLBuffer>)mid_          offset:0 atIndex:9];
-    [enc setBytes:&mp length:sizeof(mp) atIndex:10];
-    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
-                           indirectBufferOffset:16u
-                          threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-
     if (M >= 9u) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_dense16_[rs]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_dense16_[rs_g][rs_u]];
         set_tv(lv.gate.pay,    0);
         set_tv(lv.gate.tail,   1);
         set_tv(lv.gate.scales, 2);
@@ -1983,39 +2787,47 @@ void QtipMoeEncoder::encode_moe(id enc_id,
                                indirectBufferOffset:64u
                               threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
     }
+
+    if (M >= 3u) {
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_dense_[rs_g][rs_u]];
+        set_tv(lv.gate.pay,    0);
+        set_tv(lv.gate.tail,   1);
+        set_tv(lv.gate.scales, 2);
+        set_tv(lv.up.pay,      3);
+        set_tv(lv.up.tail,     4);
+        set_tv(lv.up.scales,   5);
+        [enc setBuffer:(id<MTLBuffer>)x_rot_        offset:0 atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)items_dense_  offset:0 atIndex:7];
+        [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:8];
+        [enc setBuffer:(id<MTLBuffer>)mid_          offset:0 atIndex:9];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+        [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
+                               indirectBufferOffset:16u
+                              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+    }
+
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_sparse_[rs_g][rs_u]];
+    set_tv(lv.gate.pay,    0);
+    set_tv(lv.gate.tail,   1);
+    set_tv(lv.gate.scales, 2);
+    set_tv(lv.up.pay,      3);
+    set_tv(lv.up.tail,     4);
+    set_tv(lv.up.scales,   5);
+    [enc setBuffer:(id<MTLBuffer>)x_rot_        offset:0 atIndex:6];
+    [enc setBuffer:(id<MTLBuffer>)items_sparse_ offset:0 atIndex:7];
+    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:8];
+    [enc setBuffer:(id<MTLBuffer>)mid_          offset:0 atIndex:9];
+    [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
+                           indirectBufferOffset:0u
+                          threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     barrier();
 
     encode_fwht256(enc_id, mid_, mid_rot_, M * top_k_, I_, lv.seed_dn);
     barrier();
 
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_sparse_[rs]];
-    set_tv(lv.down.pay,    0);
-    set_tv(lv.down.tail,   1);
-    set_tv(lv.down.scales, 2);
-    [enc setBuffer:(id<MTLBuffer>)mid_rot_      offset:0 atIndex:3];
-    [enc setBuffer:(id<MTLBuffer>)items_sparse_ offset:0 atIndex:4];
-    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:5];
-    [enc setBuffer:(id<MTLBuffer>)slots_out_    offset:0 atIndex:6];
-    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
-                           indirectBufferOffset:32u
-                          threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_dense_[rs]];
-    set_tv(lv.down.pay,    0);
-    set_tv(lv.down.tail,   1);
-    set_tv(lv.down.scales, 2);
-    [enc setBuffer:(id<MTLBuffer>)mid_rot_      offset:0 atIndex:3];
-    [enc setBuffer:(id<MTLBuffer>)items_dense_  offset:0 atIndex:4];
-    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:5];
-    [enc setBuffer:(id<MTLBuffer>)slots_out_    offset:0 atIndex:6];
-    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
-                           indirectBufferOffset:48u
-                          threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-
     if (M >= 9u) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_dense16_[rs]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_dense16_[rs_d]];
         set_tv(lv.down.pay,    0);
         set_tv(lv.down.tail,   1);
         set_tv(lv.down.scales, 2);
@@ -2028,6 +2840,34 @@ void QtipMoeEncoder::encode_moe(id enc_id,
                                indirectBufferOffset:80u
                               threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
     }
+
+    if (M >= 3u) {
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_dense_[rs_d]];
+        set_tv(lv.down.pay,    0);
+        set_tv(lv.down.tail,   1);
+        set_tv(lv.down.scales, 2);
+        [enc setBuffer:(id<MTLBuffer>)mid_rot_      offset:0 atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)items_dense_  offset:0 atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)slots_out_    offset:0 atIndex:6];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+        [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
+                               indirectBufferOffset:48u
+                              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+    }
+
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_sparse_[rs_d]];
+    set_tv(lv.down.pay,    0);
+    set_tv(lv.down.tail,   1);
+    set_tv(lv.down.scales, 2);
+    [enc setBuffer:(id<MTLBuffer>)mid_rot_      offset:0 atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)items_sparse_ offset:0 atIndex:4];
+    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:5];
+    [enc setBuffer:(id<MTLBuffer>)slots_out_    offset:0 atIndex:6];
+    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
+                           indirectBufferOffset:32u
+                          threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     barrier();
 
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_reduce_weighted_];
@@ -2061,8 +2901,11 @@ void QtipMoeEncoder::encode_gu_dn_inject(id enc_id,
                                          size_t wts_offset,
                                          size_t sg_offset,
                                          size_t out_offset) const {
-    const int rs = rate_slot(lv.rate);
-    if (!ready_ || !lv.valid() || rs < 0 || M == 0u || M > max_m_) {
+    const int rs_g = rate_slot(lv.eff_rate_gate());
+    const int rs_u = rate_slot(lv.eff_rate_up());
+    const int rs_d = rate_slot(lv.eff_rate_down());
+    if (!ready_ || !lv.valid() || rs_g < 0 || rs_u < 0 || rs_d < 0 ||
+        pso_m1_gu_[rs_g][rs_u] == nil || M == 0u || M > max_m_) {
         throw std::runtime_error("QtipMoeEncoder::encode_gu_dn_inject: invalid state, layer, or M");
     }
     if (lv.E != E_ || lv.D != D_ || lv.I != I_) {
@@ -2082,7 +2925,7 @@ void QtipMoeEncoder::encode_gu_dn_inject(id enc_id,
     const QtipMoeParams mp{E_, D_, I_, M, top_k_, inject_hc ? HC_ : 0u, lv.seed_gu, lv.seed_dn};
 
     if (M == 1u) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m1_gu_[rs]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m1_gu_[rs_g][rs_u]];
         set_tv(lv.gate.pay,    0);
         set_tv(lv.gate.tail,   1);
         set_tv(lv.gate.scales, 2);
@@ -2097,7 +2940,7 @@ void QtipMoeEncoder::encode_gu_dn_inject(id enc_id,
             threadsPerThreadgroup:MTLSizeMake(512u, 1u, 1u)];
         barrier();
 
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m1_dn_inject_[rs]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m1_dn_inject_[rs_d]];
         set_tv(lv.down.pay,    0);
         set_tv(lv.down.tail,   1);
         set_tv(lv.down.scales, 2);
@@ -2133,40 +2976,8 @@ void QtipMoeEncoder::encode_gu_dn_inject(id enc_id,
     encode_fwht256(enc_id, x_buf, x_rot_, M, D_, lv.seed_gu, x_offset);
     barrier();
 
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_sparse_[rs]];
-    set_tv(lv.gate.pay,    0);
-    set_tv(lv.gate.tail,   1);
-    set_tv(lv.gate.scales, 2);
-    set_tv(lv.up.pay,      3);
-    set_tv(lv.up.tail,     4);
-    set_tv(lv.up.scales,   5);
-    [enc setBuffer:(id<MTLBuffer>)x_rot_        offset:0 atIndex:6];
-    [enc setBuffer:(id<MTLBuffer>)items_sparse_ offset:0 atIndex:7];
-    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:8];
-    [enc setBuffer:(id<MTLBuffer>)routed_mid    offset:0 atIndex:9];
-    [enc setBytes:&mp length:sizeof(mp) atIndex:10];
-    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
-                           indirectBufferOffset:0u
-                          threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_dense_[rs]];
-    set_tv(lv.gate.pay,    0);
-    set_tv(lv.gate.tail,   1);
-    set_tv(lv.gate.scales, 2);
-    set_tv(lv.up.pay,      3);
-    set_tv(lv.up.tail,     4);
-    set_tv(lv.up.scales,   5);
-    [enc setBuffer:(id<MTLBuffer>)x_rot_        offset:0 atIndex:6];
-    [enc setBuffer:(id<MTLBuffer>)items_dense_  offset:0 atIndex:7];
-    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:8];
-    [enc setBuffer:(id<MTLBuffer>)routed_mid    offset:0 atIndex:9];
-    [enc setBytes:&mp length:sizeof(mp) atIndex:10];
-    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
-                           indirectBufferOffset:16u
-                          threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-
     if (M >= 9u) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_dense16_[rs]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_dense16_[rs_g][rs_u]];
         set_tv(lv.gate.pay,    0);
         set_tv(lv.gate.tail,   1);
         set_tv(lv.gate.scales, 2);
@@ -2182,39 +2993,47 @@ void QtipMoeEncoder::encode_gu_dn_inject(id enc_id,
                                indirectBufferOffset:64u
                               threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
     }
+
+    if (M >= 3u) {
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_dense_[rs_g][rs_u]];
+        set_tv(lv.gate.pay,    0);
+        set_tv(lv.gate.tail,   1);
+        set_tv(lv.gate.scales, 2);
+        set_tv(lv.up.pay,      3);
+        set_tv(lv.up.tail,     4);
+        set_tv(lv.up.scales,   5);
+        [enc setBuffer:(id<MTLBuffer>)x_rot_        offset:0 atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)items_dense_  offset:0 atIndex:7];
+        [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:8];
+        [enc setBuffer:(id<MTLBuffer>)routed_mid    offset:0 atIndex:9];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+        [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
+                               indirectBufferOffset:16u
+                              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+    }
+
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_gu_sparse_[rs_g][rs_u]];
+    set_tv(lv.gate.pay,    0);
+    set_tv(lv.gate.tail,   1);
+    set_tv(lv.gate.scales, 2);
+    set_tv(lv.up.pay,      3);
+    set_tv(lv.up.tail,     4);
+    set_tv(lv.up.scales,   5);
+    [enc setBuffer:(id<MTLBuffer>)x_rot_        offset:0 atIndex:6];
+    [enc setBuffer:(id<MTLBuffer>)items_sparse_ offset:0 atIndex:7];
+    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:8];
+    [enc setBuffer:(id<MTLBuffer>)routed_mid    offset:0 atIndex:9];
+    [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
+                           indirectBufferOffset:0u
+                          threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     barrier();
 
     encode_fwht256(enc_id, routed_mid, mid_rot_, M * top_k_, I_, lv.seed_dn);
     barrier();
 
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_sparse_[rs]];
-    set_tv(lv.down.pay,    0);
-    set_tv(lv.down.tail,   1);
-    set_tv(lv.down.scales, 2);
-    [enc setBuffer:(id<MTLBuffer>)mid_rot_      offset:0 atIndex:3];
-    [enc setBuffer:(id<MTLBuffer>)items_sparse_ offset:0 atIndex:4];
-    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:5];
-    [enc setBuffer:(id<MTLBuffer>)slots_out_    offset:0 atIndex:6];
-    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
-                           indirectBufferOffset:32u
-                          threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_dense_[rs]];
-    set_tv(lv.down.pay,    0);
-    set_tv(lv.down.tail,   1);
-    set_tv(lv.down.scales, 2);
-    [enc setBuffer:(id<MTLBuffer>)mid_rot_      offset:0 atIndex:3];
-    [enc setBuffer:(id<MTLBuffer>)items_dense_  offset:0 atIndex:4];
-    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:5];
-    [enc setBuffer:(id<MTLBuffer>)slots_out_    offset:0 atIndex:6];
-    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
-                           indirectBufferOffset:48u
-                          threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-
     if (M >= 9u) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_dense16_[rs]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_dense16_[rs_d]];
         set_tv(lv.down.pay,    0);
         set_tv(lv.down.tail,   1);
         set_tv(lv.down.scales, 2);
@@ -2227,6 +3046,34 @@ void QtipMoeEncoder::encode_gu_dn_inject(id enc_id,
                                indirectBufferOffset:80u
                               threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
     }
+
+    if (M >= 3u) {
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_dense_[rs_d]];
+        set_tv(lv.down.pay,    0);
+        set_tv(lv.down.tail,   1);
+        set_tv(lv.down.scales, 2);
+        [enc setBuffer:(id<MTLBuffer>)mid_rot_      offset:0 atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)items_dense_  offset:0 atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)slots_out_    offset:0 atIndex:6];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+        [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
+                               indirectBufferOffset:48u
+                              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+    }
+
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_dn_sparse_[rs_d]];
+    set_tv(lv.down.pay,    0);
+    set_tv(lv.down.tail,   1);
+    set_tv(lv.down.scales, 2);
+    [enc setBuffer:(id<MTLBuffer>)mid_rot_      offset:0 atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)items_sparse_ offset:0 atIndex:4];
+    [enc setBuffer:(id<MTLBuffer>)sorted_slots_ offset:0 atIndex:5];
+    [enc setBuffer:(id<MTLBuffer>)slots_out_    offset:0 atIndex:6];
+    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)dispatch_args_
+                           indirectBufferOffset:32u
+                          threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     barrier();
 
     if (sh_out_h != nil) {
@@ -2256,8 +3103,13 @@ void QtipMoeEncoder::encode_gu_dn_inject(id enc_id,
     [enc setBuffer:(id<MTLBuffer>)(h_buf ? h_buf : out_buf)           offset:0          atIndex:8];
     [enc setBuffer:(id<MTLBuffer>)(inject_buf ? inject_buf : out_buf) offset:0          atIndex:9];
     [enc setBytes:&mp length:sizeof(mp) atIndex:10];
-    [enc dispatchThreadgroups:MTLSizeMake(D_ >> 5u, M, 1u)
-        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+    if (M <= 8u) {
+        [enc dispatchThreadgroups:MTLSizeMake(D_ >> 5u, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake(D_ >> 5u, M, 1u)
+            threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+    }
 }
 
 void QtipMoeEncoder::encode_add_shared(id enc_id,

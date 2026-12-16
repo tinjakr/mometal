@@ -31,8 +31,9 @@ Measured on Apple M4 Max (48 GiB unified RAM, macOS 26, Release ThinLTO build, S
 |---|---|---|---:|---:|---|
 | `Qwen3.8-27B-4bit` | Universal `BlockGraphModel` | 512p / 64g (`bench`, default DFlash 2 + Universal ANE-Split v2 + `FastLmHead`) | ~459 tok/s | ~96.5 tok/s | Packed tile cache `0.15 GB` (shared `lm_head` only) |
 | `LFM3-1.7B-MLX4` | Universal `BlockGraphModel` | 512p / 64g (`bench`, GPU-only) | ~4,600 tok/s | ~404 tok/s | Hybrid conv + attention on unified blocks |
-| `Qwen4-35B-A3B-4bit` | `Qwen4Model` | Plain decode (same-math, GPU-only) / DFlash 2 speculative | ~2,755 tok/s (3-slot ANE prewarm) | ~168.4 / ~263.9 tok/s | 3-slot CoreML ANE (`--ane-unaligned`) + DFlash 2 + `DynHorizon`; `19.27 GB` mapped, `~314 ms` live vision TTFT (`768px` `MIVF`) |
+| `Qwen4-35B-A3B-4bit` | `Qwen4Model` | Plain decode (GPU-only) / DFlash 2 (`bench 512` / coding 256g) / `B=4` batched-spec | ~1,625 (GPU `M=512`) / ~2,755 tok/s (3-slot ANE) | 175.4 / 199.0–264.8 / 396.6 tok/s | 3-slot CoreML ANE (`--ane-unaligned`) + DFlash 2 + `DynHorizon`; `19.27 GB` mapped, `10.09` WikiText-2 PPL (`74.4%` BF16 Top-1), `~314 ms` live vision TTFT (`768px` `MIVF`) |
 | `Qwen4-35B-A3B` (`--qtip-moe fisher_c`) | `Qwen4Model` | GPU-only `M=512` `bench` / 3-slot ANE `/v1/prewarm` | 1,422 / 2,255 tok/s | ~151.5 tok/s (M=1 `6.60 ms`) | `3.21 bpw` (`14.42 GB` mapped, `-4.85 GB` vs Q4); `M=512` + `BM=16` dense MMA + tiled router/shared + 3-slot ANE `PACK_SH`; `~334–336 ms` live vision TTFT |
+| `Qwen4-35B-A3B` (Q8-spine + LDLQ `fisher_hq` QTIP) | `Qwen4Model` | Plain decode / DFlash 2 (`bench 512` / coding 256g) / `B=4` batched-spec / 3-slot ANE (`M=2048`–`3584`) | 1,470 (GPU `M=512`) / 2,208–2,216 tok/s (3-slot ANE) | 123.1 / 145.8–215.0 / 284.0 tok/s | `14.24 GB` mapped (`-5.03 GB` vs Q4); **WikiText-2 4k vs BF16: `8.11` PPL, `0.1377` KL, `86.13%` Top-1** (3-slot ANE: `8.12` PPL, `0.1355` KL, `85.64%` Top-1); `69.8%` DFlash 2 coding acceptance (`4.18 tok/rnd`) |
 
 ### Interactive Multimodal & Background Latency (Lasta on M4 Max)
 

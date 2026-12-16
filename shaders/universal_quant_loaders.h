@@ -317,14 +317,16 @@ struct LoaderMlxQ8 {
         const float sc = u_read_typed_scalar(buf_s, sb_idx, p.scale_dtype);
         const float bi = u_read_typed_scalar(buf_b, sb_idx, p.scale_dtype);
         const uint2 w2 = u_ld_u32x2_a4(row_w + (ulong)k_base);
-        out[0] = fma(float((w2.x >>  0u) & 0xFFu), sc, bi);
-        out[1] = fma(float((w2.x >>  8u) & 0xFFu), sc, bi);
-        out[2] = fma(float((w2.x >> 16u) & 0xFFu), sc, bi);
-        out[3] = fma(float((w2.x >> 24u) & 0xFFu), sc, bi);
-        out[4] = fma(float((w2.y >>  0u) & 0xFFu), sc, bi);
-        out[5] = fma(float((w2.y >>  8u) & 0xFFu), sc, bi);
-        out[6] = fma(float((w2.y >> 16u) & 0xFFu), sc, bi);
-        out[7] = fma(float((w2.y >> 24u) & 0xFFu), sc, bi);
+        const uchar4 c0 = as_type<uchar4>(w2.x);
+        const uchar4 c1 = as_type<uchar4>(w2.y);
+        out[0] = fma(float(c0.x), sc, bi);
+        out[1] = fma(float(c0.y), sc, bi);
+        out[2] = fma(float(c0.z), sc, bi);
+        out[3] = fma(float(c0.w), sc, bi);
+        out[4] = fma(float(c1.x), sc, bi);
+        out[5] = fma(float(c1.y), sc, bi);
+        out[6] = fma(float(c1.z), sc, bi);
+        out[7] = fma(float(c1.w), sc, bi);
     }
 };
 

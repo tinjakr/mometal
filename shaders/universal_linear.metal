@@ -116,6 +116,38 @@ inline float u_q2k_block_dot(const device uchar* bp, uint lane, uint base_is,
     return fma(float(dm.x), dq, -float(dm.y) * dm_s);
 }
 
+inline uint4 u_ld_u32x4_opt(const device uchar* p, bool a16) {
+    if (a16) return *(const device uint4*)p;
+    if ((ulong(p) & 3ul) == 0ul) return uint4(*(const device packed_uint4*)p);
+    return uint4(
+        as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 0u))),
+        as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 4u))),
+        as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 8u))),
+        as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 12u)))
+    );
+}
+
+inline float u_mlx_q8_g64_dot32(const device uchar* rw, const device uchar* S, const device uchar* B,
+                                uint row_idx, uint k, uint k_blocks, bool w_a16,
+                                const thread half4 (&xv)[8], float xs) {
+    const uint sb_idx = row_idx * k_blocks + (k >> 6u);
+    const float sc = u_bf16_to_f32(u_ld_u16_a2(S + (ulong)sb_idx * 2ul));
+    const float bi = u_bf16_to_f32(u_ld_u16_a2(B + (ulong)sb_idx * 2ul));
+    const device uchar* wp = rw + (ulong)k;
+    const uint4 q0 = u_ld_u32x4_opt(wp, w_a16);
+    const uint4 q1 = u_ld_u32x4_opt(wp + 16u, w_a16);
+    float4 a0 = fma(float4(as_type<uchar4>(q0.x)), float4(xv[0]),
+                    float4(as_type<uchar4>(q0.y)) * float4(xv[1]));
+    float4 a1 = fma(float4(as_type<uchar4>(q0.z)), float4(xv[2]),
+                    float4(as_type<uchar4>(q0.w)) * float4(xv[3]));
+    a0 = fma(float4(as_type<uchar4>(q1.x)), float4(xv[4]), a0);
+    a1 = fma(float4(as_type<uchar4>(q1.y)), float4(xv[5]), a1);
+    a0 = fma(float4(as_type<uchar4>(q1.z)), float4(xv[6]), a0);
+    a1 = fma(float4(as_type<uchar4>(q1.w)), float4(xv[7]), a1);
+    const float4 dp = a0 + a1;
+    return fma(sc, (dp.x + dp.y) + (dp.z + dp.w), bi * xs);
+}
+
 // ============================================================================
 // 1. M = 1 Bandwidth-Optimal GEMV (4 simdgroups x 2 rows = 8 rows / TG;
 //    branch-free fast path on full pairs for max Apple9 occupancy & cold DRAM SOL)
@@ -136,6 +168,50 @@ kernel void univ_gemv1(
     if (r0 >= p.N) return;
     const ulong rb = (ulong)p.row_bytes;
     const device uchar* rw0 = W + (ulong)r0 * rb;
+
+    if (FC_QUANT_KIND == 5u && p.group_size == 64u && p.scale_dtype == 0u &&
+        ((p.K & 63u) == 0u) && ((ulong(X) & 7ul) == 0ul)) {
+        // Vectorized 32-elem/lane MLX_Q8_G64 BF16-scale fast path (4x fewer scale reads, 128-bit coalesced loads).
+        const bool w_a16 = ((ulong(W) & 15ul) == 0ul) && ((p.row_bytes & 15u) == 0u);
+        if (r0 + 1u < p.N) {
+            const device uchar* rw1 = rw0 + rb;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            for (uint k = lane * 32u; k < p.K; k += 1024u) {
+                half4 xv[8];
+                float xs = 0.0f;
+                const device half4* xp = (const device half4*)(X + k);
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const half4 v = xp[j]; xv[j] = v;
+                    xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
+                }
+                acc0 += u_mlx_q8_g64_dot32(rw0, S, B, r0,      k, p.k_blocks, w_a16, xv, xs);
+                acc1 += u_mlx_q8_g64_dot32(rw1, S, B, r0 + 1u, k, p.k_blocks, w_a16, xv, xs);
+            }
+            acc0 = simd_sum(acc0);
+            acc1 = simd_sum(acc1);
+            if (lane == 0u) {
+                Y[r0]      = p.add_residual ? (Y[r0]      + acc0) : acc0;
+                Y[r0 + 1u] = p.add_residual ? (Y[r0 + 1u] + acc1) : acc1;
+            }
+            return;
+        }
+        float acc0 = 0.0f;
+        for (uint k = lane * 32u; k < p.K; k += 1024u) {
+            half4 xv[8];
+            float xs = 0.0f;
+            const device half4* xp = (const device half4*)(X + k);
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                const half4 v = xp[j]; xv[j] = v;
+                xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
+            }
+            acc0 += u_mlx_q8_g64_dot32(rw0, S, B, r0, k, p.k_blocks, w_a16, xv, xs);
+        }
+        acc0 = simd_sum(acc0);
+        if (lane == 0u) Y[r0] = p.add_residual ? (Y[r0] + acc0) : acc0;
+        return;
+    }
 
     if (FC_QUANT_KIND == 12u && ((ulong(W) & 3ul) == 0ul) && ((ulong(X) & 7ul) == 0ul) && ((p.K & 255u) == 0u)) {
         // Zero-divergence, zero-shuffle direct-L1 Q4_K fast path with exact FP32 nibble dots.
@@ -535,6 +611,19 @@ inline void u_tiled_load(
             // Direct F16 -> sW copy (bypasses half->float->half conversion completely).
             const device half4* sw = (const device half4*)(rw + (ulong)gk * 2ul);
             dw[0] = sw[0]; dw[1] = sw[1]; dw[2] = sw[2]; dw[3] = sw[3];
+        } else if (FC_QUANT_KIND == 5u && p.group_size >= 16u && (p.group_size & 15u) == 0u &&
+                   p.scale_dtype == 0u && gk + 16u <= p.K) {
+            // Bulk 16-byte MLX_Q8 BF16-scale -> sW dequant (1 scale/bias fetch + 1 uint4 load per 16 weights).
+            const uint sb_idx = g_rw * p.k_blocks + u_div_hint(gk, p.group_size, p.shift_pack & 0xFFu);
+            const float sc = u_bf16_to_f32(u_ld_u16_a2(S + (ulong)sb_idx * 2ul));
+            const float bi = u_bf16_to_f32(u_ld_u16_a2(B + (ulong)sb_idx * 2ul));
+            const device uchar* wp = rw + (ulong)gk;
+            const uint4 w4 = u_ld_u32x4_opt(wp, (ulong(wp) & 15ul) == 0ul);
+            const float4 sc4 = float4(sc), bi4 = float4(bi);
+            dw[0] = clamp_f16x4(fma(float4(as_type<uchar4>(w4.x)), sc4, bi4));
+            dw[1] = clamp_f16x4(fma(float4(as_type<uchar4>(w4.y)), sc4, bi4));
+            dw[2] = clamp_f16x4(fma(float4(as_type<uchar4>(w4.z)), sc4, bi4));
+            dw[3] = clamp_f16x4(fma(float4(as_type<uchar4>(w4.w)), sc4, bi4));
         } else {
             float wf0[8];
             univ_load8(rw, S, B, g_rw, gk, p, wf0);
@@ -1046,18 +1135,35 @@ kernel void univ_head_argmax1(
         const device uchar* rw0 = W + (ulong)r0 * (ulong)p.row_bytes;
         const device uchar* rw1 = has_r1 ? (W + (ulong)r1 * (ulong)p.row_bytes) : rw0;
         float s0 = 0.0f, s1 = 0.0f;
-        for (uint k = lane * 8u; k < p.K; k += 256u) {
-            float xv[8];
-            u_load_x8(X, k, p.K, xv);
-            float w0[8];
-            univ_load8(rw0, S, B, r0, k, p, w0);
-            #pragma unroll
-            for (uint j = 0u; j < 8u; ++j) s0 = fma(w0[j], xv[j], s0);
-            if (has_r1) {
-                float w1[8];
-                univ_load8(rw1, S, B, r1, k, p, w1);
+        if (FC_QUANT_KIND == 5u && p.group_size == 64u && p.scale_dtype == 0u &&
+            ((p.K & 63u) == 0u) && ((ulong(X) & 7ul) == 0ul)) {
+            const bool w_a16 = ((ulong(W) & 15ul) == 0ul) && ((p.row_bytes & 15u) == 0u);
+            for (uint k = lane * 32u; k < p.K; k += 1024u) {
+                half4 xv[8];
+                float xs = 0.0f;
+                const device half4* xp = (const device half4*)(X + k);
                 #pragma unroll
-                for (uint j = 0u; j < 8u; ++j) s1 = fma(w1[j], xv[j], s1);
+                for (uint j = 0u; j < 8u; ++j) {
+                    const half4 v = xp[j]; xv[j] = v;
+                    xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
+                }
+                s0 += u_mlx_q8_g64_dot32(rw0, S, B, r0, k, p.k_blocks, w_a16, xv, xs);
+                if (has_r1) s1 += u_mlx_q8_g64_dot32(rw1, S, B, r1, k, p.k_blocks, w_a16, xv, xs);
+            }
+        } else {
+            for (uint k = lane * 8u; k < p.K; k += 256u) {
+                float xv[8];
+                u_load_x8(X, k, p.K, xv);
+                float w0[8];
+                univ_load8(rw0, S, B, r0, k, p, w0);
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) s0 = fma(w0[j], xv[j], s0);
+                if (has_r1) {
+                    float w1[8];
+                    univ_load8(rw1, S, B, r1, k, p, w1);
+                    #pragma unroll
+                    for (uint j = 0u; j < 8u; ++j) s1 = fma(w1[j], xv[j], s1);
+                }
             }
         }
         acc0 = simd_sum(s0);
@@ -1154,13 +1260,29 @@ kernel void univ_s2_gather_per_tok(
     const device half*  xm = X + (ulong)m * (ulong)sp.lin.K;
     const device uchar* rw = W + (ulong)vid * (ulong)sp.lin.row_bytes;
     float acc = 0.0f;
-    for (uint k = lane * 8u; k < sp.lin.K; k += 256u) {
-        float xv[8];
-        u_load_x8(xm, k, sp.lin.K, xv);
-        float wv[8];
-        univ_load8(rw, S, B, vid, k, sp.lin, wv);
-        #pragma unroll
-        for (uint j = 0u; j < 8u; ++j) acc = fma(wv[j], xv[j], acc);
+    if (FC_QUANT_KIND == 5u && sp.lin.group_size == 64u && sp.lin.scale_dtype == 0u &&
+        ((sp.lin.K & 63u) == 0u) && ((ulong(xm) & 7ul) == 0ul)) {
+        const bool w_a16 = ((ulong(W) & 15ul) == 0ul) && ((sp.lin.row_bytes & 15u) == 0u);
+        for (uint k = lane * 32u; k < sp.lin.K; k += 1024u) {
+            half4 xv[8];
+            float xs = 0.0f;
+            const device half4* xp = (const device half4*)(xm + k);
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                const half4 v = xp[j]; xv[j] = v;
+                xs += (float(v.x) + float(v.y)) + (float(v.z) + float(v.w));
+            }
+            acc += u_mlx_q8_g64_dot32(rw, S, B, vid, k, sp.lin.k_blocks, w_a16, xv, xs);
+        }
+    } else {
+        for (uint k = lane * 8u; k < sp.lin.K; k += 256u) {
+            float xv[8];
+            u_load_x8(xm, k, sp.lin.K, xv);
+            float wv[8];
+            univ_load8(rw, S, B, vid, k, sp.lin, wv);
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) acc = fma(wv[j], xv[j], acc);
+        }
     }
     acc = simd_sum(acc);
     if (lane == 0u) {

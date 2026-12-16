@@ -421,6 +421,8 @@ bool is_essential_repo_file(const std::string& p) {
     if (p.empty() || p[0] == '.') return false;
     // Skip duplicate PyTorch/original subfolders if present.
     if (p.rfind("original/", 0) == 0 || p.rfind(".git", 0) == 0) return false;
+    // Pre-encoded standalone QTIP-256st MoE weights (e.g. Qwen4 16 GB / 24 GB compact checkpoints).
+    if (p == "qtip_moe.bin") return true;
     static const char* kAllowedExts[] = {
         ".safetensors", ".json", ".txt", ".tiktoken", ".model", ".jinja", ".py",
     };

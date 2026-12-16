@@ -71,8 +71,14 @@ void BitScreenHead::init(MetalContext& ctx,
                 {{fc::FC_DIM_D, hidden_size_}}, {}, mult32);
         }
         pso_select_ = MetalContext::pipeline_cached(dev, "tfc_head", lib, "tfc_bs_select", mult32);
+        std::vector<std::pair<uint32_t, uint32_t>> rescore_u32 = {{fc::FC_DIM_K, hidden_size_}};
+        std::vector<std::pair<uint32_t, uint32_t>> build_u32   = {{fc::FC_DIM_D, hidden_size_}};
+        if (opts.quant_scheme != 0u) {
+            rescore_u32.emplace_back(fc::FC_QUANT_SCHEME, opts.quant_scheme);
+            build_u32.emplace_back(fc::FC_QUANT_SCHEME, opts.quant_scheme);
+        }
         pso_rescore_ = MetalContext::pipeline_fc_cached(
-            dev, "tfc_head", lib, "tfc_bs_rescore", {{fc::FC_DIM_K, hidden_size_}}, {}, mult32);
+            dev, "tfc_head", lib, "tfc_bs_rescore", rescore_u32, {}, mult32);
         if (opts.need_topk) {
             pso_topk_ = MetalContext::pipeline_cached(dev, "tfc_head", lib, "tfc_df_bs_topk", mult32);
         }
@@ -93,7 +99,7 @@ void BitScreenHead::init(MetalContext& ctx,
         buf_parts_ = ctx.alloc_private(static_cast<size_t>(max_batch_p_) * 64ull * 8ull);
 
         id<MTLComputePipelineState> p_build = (id<MTLComputePipelineState>)MetalContext::pipeline_fc_cached(
-            dev, "tfc_head", lib, "tfc_bs_build", {{fc::FC_DIM_D, hidden_size_}}, {}, mult32);
+            dev, "tfc_head", lib, "tfc_bs_build", build_u32, {}, mult32);
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:p_build];

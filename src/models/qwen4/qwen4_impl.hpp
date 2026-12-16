@@ -153,7 +153,11 @@ inline void barrier(id<MTLComputeCommandEncoder> enc) {
 }
 
 inline mi::blocks::Q4MatRef as_q4_ref(const Q4W& w) noexcept {
-    return mi::blocks::Q4MatRef{w.w, w.s, w.b, w.out, w.in, w.tile, w.tile_kind, w.tile_exp_base0, 0u};
+    mi::blocks::Q4MatRef ref{w.w, w.s, w.b, w.out, w.in, w.tile, w.tile_kind, w.tile_exp_base0, 0u};
+    ref.quant = w.quant;
+    ref.group_size = 64u;
+    ref.scale_dtype = mi::blocks::MatRef::scale_dtype_from(w.s.dtype);
+    return ref;
 }
 
 inline bool aligned16(const Q4W& w) {
@@ -196,6 +200,7 @@ struct Qwen4Model::Impl {
         });
     }
     ~Impl() {
+        flush_hessian_save();
         ane_bg_cancel.store(true, std::memory_order_release);
         {
             std::thread th_join;
@@ -321,6 +326,23 @@ struct Qwen4Model::Impl {
         nh.tile_exp_base = lm_head.tile_exp_base0;
         nh.prefer_tile = false;
         return nh;
+    }
+    void encode_fast_lmhead_argmax(id<MTLComputeCommandEncoder> enc,
+                                   id x_buf, size_t x_off, uint32_t M,
+                                   id out_argmax_buf, size_t out_argmax_off = 0u) const {
+        if (lm_head.is_q4()) {
+            fast_lmhead_enc.encode_argmax(enc, fast_lmhead_cache.view(), make_native_lm_head(),
+                                          x_buf, x_off, M, out_argmax_buf, out_argmax_off, nil, 0u,
+                                          fast_lmhead_k, /*x_is_f32=*/false);
+        } else {
+            fast_lmhead_enc.encode_argmax_custom_s2(
+                enc, fast_lmhead_cache.view(), x_buf, x_off, M,
+                [this](id cb_enc, id xf16, size_t xoff, id cids, id cvals, uint32_t cb_M, uint32_t K_sh) {
+                    br.encode_s2_gather((id<MTLComputeCommandEncoder>)cb_enc, lm_head, xf16, xoff, cb_M,
+                                        cids, cvals, K_sh);
+                },
+                out_argmax_buf, out_argmax_off, nil, 0u, fast_lmhead_k, /*x_is_f32=*/false);
+        }
     }
     bool has_qtip_layer(size_t li) const noexcept {
         return qtip_mode != QtipMoeMode::Off && qtip_cache.ready() && qtip_enc.ready() &&
@@ -689,6 +711,24 @@ struct Qwen4Model::Impl {
             return off;
         }
     } dump;
+
+    // Optional MoE Hessian calibration accumulator (MOMETAL_QTIP_HESSIAN_SAVE, 0 overhead when off).
+    struct HessCalib {
+        std::string out_path;
+        bool active = false;
+        uint32_t max_m = 0u;
+        id gu_stage = nil;                // shared half [n_layers, max_m, D]
+        id dn_stage = nil;                // shared half [n_layers, max_m * K, I]
+        std::vector<double> h_gu;         // [n_layers, D * D] FP64 upper triangle
+        std::vector<double> h_dn;         // [n_layers, I * I] FP64 upper triangle
+        std::vector<double> x_tmp;        // [max_m * D] FP64 scratch
+        std::vector<double> m_tmp;        // [max_m * K * I] FP64 scratch
+        uint64_t total_tokens = 0u;
+        uint64_t total_dn_rows = 0u;
+    } hess;
+    void init_hessian_calib(uint32_t M);
+    void accumulate_hessian(uint32_t M);
+    void flush_hessian_save();
 
     // Stage profile (MOMETAL_QWEN4_PROFILE, see run_chunk()) & MoE E_uniq(M) telemetry (MOMETAL_PROFILE=1).
     enum { kProfCommit = 0, kProfTile, kProfPle, kProfLoop, kProfMix, kProfGdn, kProfAttn, kProfInject, kProfMoe, kProfHead, kProfMtp, kProfCount };

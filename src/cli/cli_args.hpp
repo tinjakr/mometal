@@ -78,7 +78,7 @@ inline void print_usage() {
         "  --ane-models DIR       ANE pack directory: auto|off|<dir> (default: auto; --ane-models off forces GPU-only)\n"
         "  --dyn-prec MODE        Dynamic-precision decode (Qwen4 MoE): off|hq|q4|fast (default: off)\n"
         "  --fast-lmhead MODE     Two-stage zero-cal lm_head: off|auto|slc_q2|slc_q4|hq_q2|hq_q4 (default: auto; --invariant forces off)\n"
-        "  --qtip-moe MODE        Qwen4 Apple9 Zero-LUT QTIP-256st MoE: off|fisher_c|fisher_a|fisher_e (default: off)\n"
+        "  --qtip-moe MODE        Qwen4 Apple9 Zero-LUT QTIP-256st MoE: off|fisher_c|fisher_a|fisher_e|fisher_2|fisher_16g|fisher_w3|fisher_hq|r20|r25|r30|r35 (default: off)\n"
         "  --smc-particles N      Feynman-Kac Twisted SMC parallel worlds in run/bench: 0 (off) or 2..16 (default: 0)\n"
         "  --smc-beta B           Feynman-Kac SMC tempering twist exponent beta >= 0 (default: 1.5)\n"
         "  --smc-ess F            Feynman-Kac SMC ESS resampling threshold in [0, 1] (default: 0.5)\n"
@@ -433,10 +433,14 @@ inline bool CliOptions::parse_args(int argc, char** argv) {
                 qtip_moe_mode = (a == "--qtip-moe") ? next() : a.substr(11);
                 qtip_moe_explicit = true;
                 if (qtip_moe_mode != "off" && qtip_moe_mode != "fisher_c" &&
-                    qtip_moe_mode != "fisher_a" && qtip_moe_mode != "fisher_e") {
+                    qtip_moe_mode != "fisher_a" && qtip_moe_mode != "fisher_e" &&
+                    qtip_moe_mode != "fisher_2" && qtip_moe_mode != "fisher_16g" &&
+                    qtip_moe_mode != "fisher_w3" && qtip_moe_mode != "fisher_hq" &&
+                    qtip_moe_mode != "r20" && qtip_moe_mode != "r25" &&
+                    qtip_moe_mode != "r30" && qtip_moe_mode != "r35") {
                     throw std::runtime_error(
                         "Invalid --qtip-moe value: " + qtip_moe_mode +
-                        " (expected off, fisher_c, fisher_a, or fisher_e)");
+                        " (expected off, fisher_c, fisher_a, fisher_e, fisher_2, fisher_16g, fisher_w3, fisher_hq, r20, r25, r30, or r35)");
                 }
             } else if (a == "--smc-particles" || a.rfind("--smc-particles=", 0) == 0) {
                 const std::string val = (a == "--smc-particles") ? next() : a.substr(16);

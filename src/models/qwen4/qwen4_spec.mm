@@ -2177,9 +2177,7 @@ void Qwen4Model::forward_batch_spec(const SeqId* seqs, const int* anchor_tokens,
 
         id logits_out = all_greedy ? I.verify.vlogits : I.bspec.buf_vlogits_shared;
         if (all_greedy && I.can_use_fast_lmhead(M)) {
-            I.fast_lmhead_enc.encode_argmax(enc, I.fast_lmhead_cache.view(), I.make_native_lm_head(),
-                                            I.x, 0u, M, I.verify.vargmax, 0u, nil, 0u,
-                                            I.fast_lmhead_k, /*x_is_f32=*/false);
+            I.encode_fast_lmhead_argmax(enc, I.x, 0u, M, I.verify.vargmax, 0u);
         } else {
             I.br.encode_head_argmax_rows_at(enc, I.lm_head, I.x, 0, logits_out, 0, I.verify.vargmax, 0, M, /*write_logits=*/!all_greedy);
         }

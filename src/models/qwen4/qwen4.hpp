@@ -241,6 +241,9 @@ public:
                                  bool write_logits = true);
     void encode_head_argmax_rows_at(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, id logits,
                                     size_t logits_off, id argmax_out, size_t argmax_off, uint32_t M, bool write_logits = true);
+    // FastLmHead Stage-2 exact shortlist dot products (supports MLX_Q8_G64 and any universal QuantKind).
+    void encode_s2_gather(id<MTLComputeCommandEncoder> enc, const Q4W& head, id x, size_t x_off, uint32_t M,
+                          id cand_ids, id cand_vals, uint32_t K_sh) const;
     static constexpr uint32_t kRowsMax = 4;   // rows per chunk of the verify head (gemv_rows)
     // dst[0..n) = src[0..n) (float32, byte offsets).
     void encode_copy_f32(id<MTLComputeCommandEncoder> enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t n);

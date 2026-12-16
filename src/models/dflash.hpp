@@ -246,7 +246,8 @@ public:
                                     const TensorView& lm_head_w,
                                     const TensorView& lm_head_s,
                                     const TensorView& lm_head_b,
-                                    uint32_t sel_top_k = 0u) const;
+                                    uint32_t sel_top_k = 0u,
+                                    uint32_t lmh_quant_scheme = 0u) const;
 
     // GPU encode helpers. Each appends dispatches to the caller's compute encoder and does not wait on the GPU.
     static uint32_t recommended_lmhead_tgs(uint32_t v_eff, uint32_t top_k,

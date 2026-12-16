@@ -5,7 +5,9 @@
 using namespace metal;
 
 inline ushort tfc_ld_u16(const device uchar* base, ulong idx) {
-    return as_type<ushort>(uchar2(*(const device packed_uchar2*)(base + (idx << 1))));
+    const device uchar* p = base + (idx << 1);
+    if ((ulong(p) & 1ul) == 0ul) return *(const device ushort*)p;
+    return as_type<ushort>(uchar2(*(const device packed_uchar2*)p));
 }
 
 inline uint2 tfc_ld_u32x2(const device uchar* base, ulong word_idx, bool aligned16) {
@@ -13,9 +15,9 @@ inline uint2 tfc_ld_u32x2(const device uchar* base, ulong word_idx, bool aligned
     if (aligned16) {
         return *(const device uint2*)p;
     }
-    // Under offline `-O3` Metal compilation on Apple9 (M4 Max), contiguous packed_uchar4
-    // saturates ~98-100% of aligned bandwidth on GEMV / M=1..8 MMA kernels, whereas 2x aligned
-    // funnel-shift regresses them by 4-28% due to doubled L1 traffic + shift ALU.
+    if ((ulong(p) & 3ul) == 0ul) {
+        return uint2(*(const device packed_uint2*)p);
+    }
     return uint2(
         as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 0u))),
         as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 4u)))
@@ -26,6 +28,9 @@ inline uint4 tfc_ld_u32x4(const device uchar* base, ulong word_idx, bool aligned
     const device uchar* p = base + (word_idx << 2);
     if (aligned16) {
         return *(const device uint4*)p;
+    }
+    if ((ulong(p) & 3ul) == 0ul) {
+        return uint4(*(const device packed_uint4*)p);
     }
     return uint4(
         as_type<uint>(uchar4(*(const device packed_uchar4*)(p + 0u))),
@@ -172,6 +177,40 @@ inline void tfc_dot32_q4_f16_m2(uint4 uq, const thread half4* xv0, const thread 
         a00 = fma(fl, float4(xv0[2u * t]), a00);
         a01 = fma(fh, float4(xv0[2u * t + 1u]), a01);
         a10 = fma(fl, float4(xv1[2u * t]), a10);
+        a11 = fma(fh, float4(xv1[2u * t + 1u]), a11);
+    }
+    const float4 s0 = a00 + a01, s1 = a10 + a11;
+    d0 = (s0.x + s0.y) + (s0.z + s0.w);
+    d1 = (s1.x + s1.y) + (s1.z + s1.w);
+}
+
+// Fast Q8 unsigned-byte dot product over 32 FP16 activations (2 x uint4 = 32 bytes).
+inline float tfc_dot32_q8_f16_ptr(uint4 uq0, uint4 uq1, const thread half4* xv) {
+    float4 a0 = fma(float4(as_type<uchar4>(uq0.x)), float4(xv[0]),
+                    float4(as_type<uchar4>(uq0.y)) * float4(xv[1]));
+    float4 a1 = fma(float4(as_type<uchar4>(uq0.z)), float4(xv[2]),
+                    float4(as_type<uchar4>(uq0.w)) * float4(xv[3]));
+    a0 = fma(float4(as_type<uchar4>(uq1.x)), float4(xv[4]), a0);
+    a1 = fma(float4(as_type<uchar4>(uq1.y)), float4(xv[5]), a1);
+    a0 = fma(float4(as_type<uchar4>(uq1.z)), float4(xv[6]), a0);
+    a1 = fma(float4(as_type<uchar4>(uq1.w)), float4(xv[7]), a1);
+    const float4 s = a0 + a1;
+    return (s.x + s.y) + (s.z + s.w);
+}
+
+// Single-unpack 2-row Q8 unsigned-byte dot product over 32 FP16 activations.
+inline void tfc_dot32_q8_f16_m2(uint4 uq0, uint4 uq1,
+                                const thread half4* xv0, const thread half4* xv1,
+                                thread float& d0, thread float& d1) {
+    const uint ws[8] = {uq0.x, uq0.y, uq0.z, uq0.w, uq1.x, uq1.y, uq1.z, uq1.w};
+    float4 a00 = float4(0.0f), a01 = float4(0.0f), a10 = float4(0.0f), a11 = float4(0.0f);
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) {
+        const float4 fl = float4(as_type<uchar4>(ws[2u * t]));
+        const float4 fh = float4(as_type<uchar4>(ws[2u * t + 1u]));
+        a00 = fma(fl, float4(xv0[2u * t]),      a00);
+        a01 = fma(fh, float4(xv0[2u * t + 1u]), a01);
+        a10 = fma(fl, float4(xv1[2u * t]),      a10);
         a11 = fma(fh, float4(xv1[2u * t + 1u]), a11);
     }
     const float4 s0 = a00 + a01, s1 = a10 + a11;

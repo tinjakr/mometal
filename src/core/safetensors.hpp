@@ -148,12 +148,14 @@ public:
     CpuMmapQ4Weight& operator=(const CpuMmapQ4Weight&) = delete;
 
     // Opens <prefix>.weight / .scales / .biases from model_dir, located through index.json or a scan of *.safetensors.
-    bool open(const std::string& model_dir, const std::string& prefix);
+    // When expected_in_dim > 0, auto-detects 4-bit (wsh[1]*8 == expected_in_dim) or 8-bit (wsh[1]*4 == expected_in_dim).
+    bool open(const std::string& model_dir, const std::string& prefix, uint32_t expected_in_dim = 0u);
     void close();
 
     bool valid() const { return w_ptr_ != nullptr; }
     uint32_t out_dim() const { return out_dim_; }
     uint32_t in_dim() const { return in_dim_; }
+    uint32_t bits() const { return bits_; }
 
     // Dequantizes the M requested rows into out_f32[M * in_dim]. An out-of-range token id reads row 0.
     void gather_f32(const int* token_ids, int M, float* out_f32) const;
@@ -173,6 +175,7 @@ private:
     uint32_t out_dim_ = 0;
     uint32_t in_dim_ = 0;
     uint32_t groups_per_row_ = 0;
+    uint32_t bits_ = 4;
 };
 
 DType parse_dtype(const std::string& s);

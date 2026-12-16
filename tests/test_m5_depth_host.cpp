@@ -138,8 +138,8 @@ void test_cli_args_hardening() {
     check(!parse_cli({"mometal", "serve", mdir, "--parent-pid", "-5"}, opt),
           "cli_rejects_negative_parent_pid");
 
-    check(!parse_cli({"mometal", "pull", "org/repo"}, opt),
-          "cli_rejects_removed_pull_command");
+    check(parse_cli({"mometal", "pull", "org/repo"}, opt) && opt.cmd == "pull" && opt.model_dir == "org/repo",
+          "cli_accepts_native_pull_command");
 
     check(!parse_cli({"mometal", "serve", mdir, "--kv-codec", "nvfp4"}, opt),
           "cli_rejects_removed_kv_codec_flag");

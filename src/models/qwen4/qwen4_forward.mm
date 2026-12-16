@@ -1,5 +1,10 @@
 #include "qwen4_impl.hpp"
 #include "byte_budget.hpp"
+#ifndef ACCELERATE_NEW_LAPACK
+#define ACCELERATE_NEW_LAPACK 1
+#endif
+#include <Accelerate/Accelerate.h>
+#include <cstdio>
 
 namespace mi {
 
@@ -46,6 +51,14 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
     const bool dumping = !dump.dir.empty() && !verify;
     const size_t V = static_cast<size_t>(info.vocab_size), row_bytes = size_t(HC) * D * 4u;
     if (dumping) dump_alloc(M);
+    if (!verify && !hess.active) {
+        if (auto hsave = options::get_string(options::OptionId::QtipHessianSave); hsave.has_value() && !hsave->empty()) {
+            hess.out_path = *hsave;
+            hess.active = true;
+        }
+    }
+    const bool collect_hess = hess.active && !verify && !layers.empty();
+    if (collect_hess) init_hessian_calib(M);
     static const bool prof_moe_euniq = options::get_bool(options::OptionId::Profile, false);
     const bool collect_euniq = prof_moe_euniq && M <= 16u && !exec_steps.empty() &&
                                dims.K > 0u && dims.E <= 1024u && moe.idx_buf() != nil;
@@ -237,7 +250,9 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         }
         if (static_cast<int>(li) == throw_at) throw std::runtime_error("qwen4: test failure at layer " + std::to_string(li));
         const bool br_edit = edit.has_branch(li);
-        const bool br_inj = fast_m16 && !br_edit;
+        const auto& br_out_w = L.attn ? L.at.o : L.gdn.out;
+        const bool br_out_fused = br_out_w.is_q4() || br_out_w.quant == mi::QuantKind::MLX_Q8_G64;
+        const bool br_inj = fast_m16 && !br_edit && br_out_fused;
         if (L.attn) {
             const q4m::KvCache& kc = kv[static_cast<size_t>(st.state)];
             if (!ctx.supports_residency_set()) use_kv_slab_resources(enc, kc, kv_pool.num_slabs(), true);
@@ -279,6 +294,10 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         q4m::barrier(enc);
         cut(kProfMix);
         if (st.is_final_pass) dump_act(li, 3, x);
+        if (collect_hess && st.is_final_pass && hess.gu_stage != nil) {
+            br.encode_copy_f32(enc, x, 0, hess.gu_stage, li * size_t(hess.max_m) * D * 2u, M * D / 2u);
+            q4m::barrier(enc);
+        }
         const bool need_h_now = st.save_s0 || st.save_sprev || st.apply_loop_cd;
         const bool mlp_edit = edit.has_moe(li);
         if (has_qtip_layer(li)) {
@@ -306,6 +325,11 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             }
         } else if ((fast_m16 || (fast_med && M <= 64u)) && moe.encode_inject(enc, L.moe, x, y, h, inject, M)) {   // the MoE adds its output into h
             q4m::barrier(enc);
+            if (collect_hess && st.is_final_pass && hess.dn_stage != nil && moe.mid_buf() != nil) {
+                br.encode_copy_f32(enc, moe.mid_buf(), 0, hess.dn_stage,
+                                   li * size_t(hess.max_m) * dims.K * dims.I * 2u, M * dims.K * dims.I / 2u);
+                q4m::barrier(enc);
+            }
             if (collect_euniq) {
                 br.encode_copy_f32(enc, moe.idx_buf(), 0, prof_moe_idx, si * size_t(M) * dims.K * 4u, M * dims.K);
                 q4m::barrier(enc);
@@ -319,6 +343,11 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         } else {
             moe.encode(enc, L.moe, x, y, M);
             q4m::barrier(enc);
+            if (collect_hess && st.is_final_pass && hess.dn_stage != nil && moe.mid_buf() != nil) {
+                br.encode_copy_f32(enc, moe.mid_buf(), 0, hess.dn_stage,
+                                   li * size_t(hess.max_m) * dims.K * dims.I * 2u, M * dims.K * dims.I / 2u);
+                q4m::barrier(enc);
+            }
             if (collect_euniq) {
                 br.encode_copy_f32(enc, moe.idx_buf(), 0, prof_moe_idx, si * size_t(M) * dims.K * 4u, M * dims.K);
                 q4m::barrier(enc);
@@ -381,9 +410,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
         const bool do_compact = write_vlogits && compact_sampler != nullptr && !compact_sampler->is_greedy() &&
                                 compact_sampler->compact_margin() > 0.0f && compactor.ready();
         if (!write_vlogits && can_use_fast_lmhead(M)) {
-            fast_lmhead_enc.encode_argmax(enc, fast_lmhead_cache.view(), make_native_lm_head(),
-                                          x, 0u, M, this->verify.vargmax, 0u, nil, 0u,
-                                          fast_lmhead_k, /*x_is_f32=*/false);
+            encode_fast_lmhead_argmax(enc, x, 0u, M, this->verify.vargmax, 0u);
         } else {
             br.encode_head_argmax_rows(enc, lm_head, x, this->verify.vlogits, this->verify.vargmax, M, write_vlogits);
         }
@@ -401,9 +428,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             encode_df_capture(enc, x, df_cap_src0, 0u, df_cap_n, static_cast<uint32_t>(df_last_slot));
             if (last) {
                 if (skip_logits_next && can_use_fast_lmhead(1u)) {
-                    fast_lmhead_enc.encode_argmax(enc, fast_lmhead_cache.view(), make_native_lm_head(),
-                                                  x, size_t(M - 1u) * D * 2u, 1u, argmax, 0u, nil, 0u,
-                                                  fast_lmhead_k, /*x_is_f32=*/false);
+                    encode_fast_lmhead_argmax(enc, x, size_t(M - 1u) * D * 2u, 1u, argmax, 0u);
                 } else {
                     br.encode_head_argmax(enc, lm_head, x, size_t(M - 1u) * D * 2u, logits, argmax, 0, 0, skip_logits_next);
                 }
@@ -418,9 +443,7 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
             hc.encode_final(enc, final_hc, hl, x, 1u);
             q4m::barrier(enc);
             if (skip_logits_next && can_use_fast_lmhead(1u)) {
-                fast_lmhead_enc.encode_argmax(enc, fast_lmhead_cache.view(), make_native_lm_head(),
-                                              x, 0u, 1u, argmax, 0u, nil, 0u,
-                                              fast_lmhead_k, /*x_is_f32=*/false);
+                encode_fast_lmhead_argmax(enc, x, 0u, 1u, argmax, 0u);
             } else {
                 br.encode_head_argmax(enc, lm_head, x, 0, logits, argmax, 0, 0, skip_logits_next);
             }
@@ -480,7 +503,128 @@ void Qwen4Model::Impl::run_chunk(const int* tokens, uint32_t M, bool last, doubl
                      avg, call_min, call_max, slots, avg / double(std::max(slots, 1u)),
                      cum, static_cast<unsigned long long>(moe_prof.calls[M]));
     }
+    if (collect_hess) accumulate_hessian(M);
     if (dumping) dump_files(tokens, M);
+}
+
+void Qwen4Model::Impl::init_hessian_calib(uint32_t M) {
+    const size_t n_layers = layers.size();
+    const uint32_t D = dims.D, I = dims.I, K = dims.K;
+    const uint32_t need_m = std::max(M, dims.max_rows);
+    if (hess.gu_stage == nil || need_m > hess.max_m) {
+        hess.max_m = need_m;
+        const size_t gu_bytes = n_layers * size_t(need_m) * D * 2u;
+        const size_t dn_bytes = n_layers * size_t(need_m) * K * I * 2u;
+        hess.gu_stage = ctx.alloc_shared(gu_bytes);
+        hess.dn_stage = ctx.alloc_shared(dn_bytes);
+        if (ctx.supports_residency_set()) {
+            ctx.add_resident_allocations({hess.gu_stage, hess.dn_stage}, /*commit_now=*/true, /*required=*/true);
+            res_allocs.push_back(hess.gu_stage);
+            res_allocs.push_back(hess.dn_stage);
+        }
+        hess.x_tmp.resize(size_t(need_m) * D);
+        hess.m_tmp.resize(size_t(need_m) * K * I);
+    }
+    if (hess.h_gu.empty()) {
+        hess.h_gu.assign(n_layers * size_t(D) * D, 0.0);
+        hess.h_dn.assign(n_layers * size_t(I) * I, 0.0);
+    }
+}
+
+void Qwen4Model::Impl::accumulate_hessian(uint32_t M) {
+    if (!hess.active || hess.gu_stage == nil || M == 0u) return;
+    const size_t n_layers = layers.size();
+    const int D = static_cast<int>(dims.D);
+    const int I = static_cast<int>(dims.I);
+    const int K = static_cast<int>(dims.K);
+    const int Mi = static_cast<int>(M);
+    const int MK = Mi * K;
+    const __fp16* gu_base = static_cast<const __fp16*>([(id<MTLBuffer>)hess.gu_stage contents]);
+    const __fp16* dn_base = static_cast<const __fp16*>([(id<MTLBuffer>)hess.dn_stage contents]);
+    for (size_t li = 0u; li < n_layers; ++li) {
+        const __fp16* xp = gu_base + li * size_t(hess.max_m) * size_t(D);
+        const size_t nx = size_t(M) * size_t(D);
+        for (size_t i = 0u; i < nx; ++i) hess.x_tmp[i] = static_cast<double>(xp[i]);
+        cblas_dsyrk(CblasRowMajor, CblasUpper, CblasTrans,
+                    D, Mi, 1.0, hess.x_tmp.data(), D, 1.0,
+                    hess.h_gu.data() + li * size_t(D) * size_t(D), D);
+
+        const __fp16* mp = dn_base + li * size_t(hess.max_m) * size_t(K) * size_t(I);
+        const size_t nm = size_t(M) * size_t(K) * size_t(I);
+        for (size_t i = 0u; i < nm; ++i) hess.m_tmp[i] = static_cast<double>(mp[i]);
+        cblas_dsyrk(CblasRowMajor, CblasUpper, CblasTrans,
+                    I, MK, 1.0, hess.m_tmp.data(), I, 1.0,
+                    hess.h_dn.data() + li * size_t(I) * size_t(I), I);
+    }
+    hess.total_tokens += static_cast<uint64_t>(M);
+    hess.total_dn_rows += static_cast<uint64_t>(M) * static_cast<uint64_t>(K);
+}
+
+void Qwen4Model::Impl::flush_hessian_save() {
+    if (!hess.active || hess.out_path.empty() || hess.total_tokens == 0u || hess.h_gu.empty()) return;
+    const uint32_t n_layers = static_cast<uint32_t>(layers.size());
+    const uint32_t D = dims.D, I = dims.I, K = dims.K;
+    struct alignas(8) HessHdr {
+        char magic[16];
+        uint32_t version;
+        uint32_t num_layers;
+        uint32_t D;
+        uint32_t I;
+        uint32_t K;
+        uint32_t flags;
+        uint64_t total_tokens;
+        uint64_t total_dn_rows;
+        uint64_t pad0;
+    };
+    static_assert(sizeof(HessHdr) == 64, "HessHdr must be 64B");
+    HessHdr hdr{};
+    std::memcpy(hdr.magic, "MOMETAL_QTIP_H1\0", 16);
+    hdr.version       = 1u;
+    hdr.num_layers    = n_layers;
+    hdr.D             = D;
+    hdr.I             = I;
+    hdr.K             = K;
+    hdr.flags         = 1u; // bit 0: has H_dn
+    hdr.total_tokens  = hess.total_tokens;
+    hdr.total_dn_rows = hess.total_dn_rows;
+
+    const std::string tmp_path = hess.out_path + ".tmp";
+    FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "[qwen4 hess] Failed to open %s for writing\n", tmp_path.c_str());
+        return;
+    }
+    std::fwrite(&hdr, 1, sizeof(hdr), f);
+    const double inv_gu = 1.0 / static_cast<double>(hess.total_tokens);
+    const double inv_dn = 1.0 / static_cast<double>(hess.total_dn_rows);
+    std::vector<float> buf(std::max(size_t(D) * D, size_t(I) * I));
+    for (uint32_t li = 0u; li < n_layers; ++li) {
+        const double* src = hess.h_gu.data() + size_t(li) * D * D;
+        for (uint32_t r = 0u; r < D; ++r) {
+            for (uint32_t c = r; c < D; ++c) {
+                const float v = static_cast<float>(src[size_t(r) * D + c] * inv_gu);
+                buf[size_t(r) * D + c] = v;
+                buf[size_t(c) * D + r] = v;
+            }
+        }
+        std::fwrite(buf.data(), sizeof(float), size_t(D) * D, f);
+    }
+    for (uint32_t li = 0u; li < n_layers; ++li) {
+        const double* src = hess.h_dn.data() + size_t(li) * I * I;
+        for (uint32_t r = 0u; r < I; ++r) {
+            for (uint32_t c = r; c < I; ++c) {
+                const float v = static_cast<float>(src[size_t(r) * I + c] * inv_dn);
+                buf[size_t(r) * I + c] = v;
+                buf[size_t(c) * I + r] = v;
+            }
+        }
+        std::fwrite(buf.data(), sizeof(float), size_t(I) * I, f);
+    }
+    std::fclose(f);
+    std::rename(tmp_path.c_str(), hess.out_path.c_str());
+    std::fprintf(stderr, "[qwen4 hess] Saved %uL H_gu(%ux%u) + H_dn(%ux%u) over %llu tokens -> %s\n",
+                 n_layers, D, D, I, I, static_cast<unsigned long long>(hess.total_tokens), hess.out_path.c_str());
+    hess.active = false;
 }
 
 
@@ -1854,7 +1998,9 @@ const float* Qwen4Model::forward_batch_decode(const SeqId* seqs, const int* toke
             q4m::barrier(enc);
 
             const bool br_edit = I.edit.has_branch(li);
-            const bool br_inj = fast_m16 && !br_edit;
+            const auto& br_out_w = L.attn ? L.at.o : L.gdn.out;
+            const bool br_out_fused = br_out_w.is_q4() || br_out_w.quant == mi::QuantKind::MLX_Q8_G64;
+            const bool br_inj = fast_m16 && !br_edit && br_out_fused;
             const size_t st_idx = static_cast<size_t>(st.state);
 
             if (L.attn) {
@@ -2116,9 +2262,7 @@ const float* Qwen4Model::forward_batch_decode(const SeqId* seqs, const int* toke
         I.hc.encode_final(enc, I.final_hc, I.h, I.x, B);
         q4m::barrier(enc);
         if (!want_logits && I.can_use_fast_lmhead(B)) {
-            I.fast_lmhead_enc.encode_argmax(enc, I.fast_lmhead_cache.view(), I.make_native_lm_head(),
-                                            I.x, 0u, B, I.buf_batch_argmax, 0u, nil, 0u,
-                                            I.fast_lmhead_k, /*x_is_f32=*/false);
+            I.encode_fast_lmhead_argmax(enc, I.x, 0u, B, I.buf_batch_argmax, 0u);
         } else {
             I.br.encode_head_argmax_rows_at(enc, I.lm_head, I.x, 0, logits_dst, 0, I.buf_batch_argmax, 0, B, want_logits);
         }
